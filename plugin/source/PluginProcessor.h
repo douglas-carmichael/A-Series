@@ -67,7 +67,7 @@ struct PanelEvent {
     int a = 0, b = 0;                                  // Key: code 0..18, down; Enc: index, delta; KnobPush: index
 };
 
-class Processor : public juce::AudioProcessor
+class Processor : public juce::AudioProcessor, public juce::VST3ClientExtensions
 #if ASERIES_CLAP_EXT
     , public clap_juce_extensions::clap_juce_audio_processor_capabilities
 #endif
@@ -75,6 +75,11 @@ class Processor : public juce::AudioProcessor
 public:
     Processor();
     ~Processor() override;
+
+    // VST3: the instrument's audio input ("Audio In") is an aux bus, which hosts offer as a side chain; a main input bus of an instrument
+    // gets no audio in most hosts.  A-Series FX keeps it as its main input.
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override { return this; }
+    bool getPluginHasMainInput() const override { return !JucePlugin_IsSynth; }
 
 #if ASERIES_CLAP_EXT
     // CLAP: the instrument's audio input ("Audio In") is a side chain, not its main input, so that hosts offer it as one (a main input
