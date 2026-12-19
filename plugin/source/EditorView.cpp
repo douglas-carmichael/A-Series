@@ -922,11 +922,14 @@ struct EditorView::Impl {
             add_row(std::move(nm));
         }
         if (tab == "Wave" && z.bank.empty()) {
-            static int trim_mode = 1, unused = 0, remix_var = 0, remix_slices = 0;
-            auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop on zero crossings",
-                                                  juce::StringArray{"Trim the silence only", "Trim and loop the whole (beats, phrases)", "Trim and find a sustain loop (tones)"},
-                                                  trim_mode, juce::StringArray{}, unused, "Auto trim & loop");
-            trim->on_run = [this, z](int mode, int) { model.auto_trim_loop(z, mode); };
+            static int trim_mode = 3, tempo = 0, remix_var = 0, remix_slices = 0;
+            juce::StringArray tempos{"Tempo: find it"};
+            for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
+            auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop (the tempo is for bars)",
+                                                  juce::StringArray{"Trim the silence only", "Trim and loop the whole (phrases)", "Trim and find a sustain loop (tones)",
+                                                                    "Trim and loop whole bars (beats)"},
+                                                  trim_mode, tempos, tempo, "Auto trim & loop");
+            trim->on_run = [this, z](int mode, int t) { model.auto_trim_loop(z, mode, t > 0 ? 59 + t : 0); };
             add_row(std::move(trim));
             auto rmx = std::make_unique<ToolRow>("Loop remix: the loop cut into slices in a new order, some of them changed, as a new sample in place of this one",
                                                  juce::StringArray{"Normal1", "Normal2", "Reverse1", "Reverse2", "Break", "LoFi", "Pitch", "Gate"}, remix_var,

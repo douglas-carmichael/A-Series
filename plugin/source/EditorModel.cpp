@@ -631,7 +631,7 @@ std::vector<EditorModel::Zone> EditorModel::zones(const std::string& n)
 
 // ==================================================================================================== auto trim and loop
 namespace {
-struct LoopPlan { uint32_t start, end, lstart, lend; int mode; };
+struct LoopPlan { uint32_t start, end, lstart, lend; int mode; double bpm = 0; int beats = 0; };
 
 bool rising(const std::vector<int16_t>& x, size_t i) { return i > 0 && i < x.size() && x[i - 1] < 0 && x[i] >= 0; }
 
@@ -656,9 +656,52 @@ double alike(const std::vector<int16_t>& x, size_t a, size_t b, size_t n)
     return aa > 0 && bb > 0 ? ab / std::sqrt(aa * bb) : 0;
 }
 
+// The beat of a drum loop, in words: the onsets (rises of the level in 2 ms steps) correlated with themselves, the strongest lag
+// between 60 and 200 BPM, weighted towards 120 BPM (a tempo taken for its half or double still gives a loop of whole bars),
+// then measured again over as many beats as the sound holds for the fraction of a word
+double beat_period(const std::vector<int16_t>& x, size_t s, size_t e, int rate)
+{
+    const size_t hop = std::max<size_t>(16, size_t(rate) / 500), nh = (e - s) / hop;
+    if (nh < 8) return 0;
+    std::vector<double> lv(nh), fl(nh, 0.0);
+    for (size_t k = 0; k < nh; k++) {
+        double q = 0;
+        for (size_t j = 0; j < hop; j++) { const double v = x[s + k * hop + j]; q += v * v; }
+        lv[k] = std::log(1.0 + std::sqrt(q / double(hop)));
+    }
+    double mean = 0;
+    for (size_t k = 1; k < nh; k++) { fl[k] = std::max(0.0, lv[k] - lv[k - 1]); mean += fl[k]; }
+    mean /= double(nh);
+    for (auto& v : fl) v -= mean;
+    const auto acf = [&](double lag) {                 // (a fractional lag between its two neighbours)
+        const size_t l0 = size_t(lag);
+        const double f = lag - double(l0);
+        double a = 0, b = 0;
+        for (size_t k = 0; k + l0 + 1 < nh; k++) { a += fl[k] * fl[k + l0]; b += fl[k] * fl[k + l0 + 1]; }
+        return (1 - f) * a + f * b;
+    };
+    const double h = double(hop), lo = double(rate) * 60 / 200 / h, hi = std::min(double(rate) * 60 / 60 / h, double(nh) / 2);
+    if (hi <= lo) return 0;
+    double best = lo, bestv = -1e300;
+    for (size_t L = size_t(lo); L <= size_t(hi); L++) {
+        const double bpm = double(rate) * 60 / (double(L) * h), w = std::exp(-0.5 * std::pow(std::log2(bpm / 120) / 0.6, 2));
+        const double v = acf(double(L)) * w;
+        if (v > bestv) { bestv = v; best = double(L); }
+    }
+    // over m beats: the peak near m times the lag, to a tenth of a step
+    const size_t m = std::max<size_t>(1, size_t(double(nh) * 0.75 / best));
+    double bl = best * double(m), bv = -1e300;
+    for (double L = best * double(m) - 2.0 * double(m); L <= best * double(m) + 2.0 * double(m); L += 0.1) {
+        if (L < 1 || L + 2 >= double(nh)) continue;
+        const double v = acf(L);
+        if (v > bv) { bv = v; bl = L; }
+    }
+    return bl / double(m) * h;
+}
+
 // The silence is found from the loudest word: the sound starts where it first reaches -40 dB of it and ends where it last reaches
 // -54 dB.  Loop points go to rising zero crossings, so that the jump from the loop end back to its start does not click.
-LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_lstart, uint32_t cur_lend, int cur_mode)
+LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_lstart, uint32_t cur_lend, int cur_mode, int rate = 44100, int bpm = 0)
 {
     const size_t n = x.size();
     int peak = 0;
@@ -685,6 +728,31 @@ LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_ls
         p.lend = uint32_t(std::clamp(le, size_t(p.lstart) + 1, n));
         p.start = p.lstart;
         p.end = p.lend;
+        return p;
+    }
+    if (mode == EditorModel::LoopBars) {
+        // a beat: from the first hit, whole 4/4 bars (as many as the sound fills, rounded; beats when it is shorter than a bar) at
+        // the tempo found or given (a sound that ends on the bar line may fall short of it by an eighth of a beat), the loop end on
+        // the word most like the start within a quarter of a millisecond of the exact length, so that it keeps time with a host
+        const double P = bpm > 0 ? double(rate) * 60 / bpm : beat_period(x, s, e, rate);
+        if (P < 16) throw Fail("no tempo found in the sound: choose one");
+        long beats = 4 * std::lround(double(e - s) / (4 * P));
+        if (beats < 4) beats = std::lround(double(e - s) / P);
+        beats = std::max(1L, beats);
+        while (beats > 1 && double(s) + double(beats) * P > double(n) + P / 8) beats -= beats > 4 ? 4 : 1;
+        if (double(s) + double(beats) * P > double(n) + P / 8) throw Fail("the sound is shorter than a beat at this tempo");
+        const size_t le = std::min(n, size_t(std::llround(double(s) + double(beats) * P))), r = std::max<size_t>(1, size_t(rate) / 4000);
+        size_t q = std::min(le, n - 1);
+        double qc = 1e300;
+        const double ds = s > 0 ? double(x[s]) - x[s - 1] : 0;
+        for (size_t c = le > r ? le - r : 1; c <= le + r && c < n; c++) {
+            const double cost = std::abs(double(x[c]) - x[s]) + 0.5 * std::abs((double(x[c]) - x[c - 1]) - ds) + 0.01 * std::abs(double(c) - double(le));
+            if (cost < qc) { qc = cost; q = c; }
+        }
+        p.start = p.lstart = uint32_t(s);
+        p.end = p.lend = uint32_t(std::clamp(q, s + 1, n));
+        p.bpm = double(rate) * 60 / P;
+        p.beats = int(beats);
         return p;
     }
     // a sustain loop: the period from the autocorrelation in the later part of the sound, a loop of whole periods there
@@ -820,9 +888,9 @@ std::string EditorModel::program_for(const std::string& sample)
     return no;
 }
 
-void EditorModel::auto_trim_loop(const Zone& z, int mode) { job([this, z, mode] { Turbo t(proc); auto_trim_loop_job(z, mode); }); }
+void EditorModel::auto_trim_loop(const Zone& z, int mode, int bpm) { job([this, z, mode, bpm] { Turbo t(proc); auto_trim_loop_job(z, mode, bpm); }); }
 
-void EditorModel::auto_trim_loop_job(const Zone& z, int mode)
+void EditorModel::auto_trim_loop_job(const Zone& z, int mode, int bpm)
 {
     if (!z.bank.empty()) throw Fail("A sample of a bank: edit the sample itself.");
     const Sample s = read_sample(z.sample, true);
@@ -833,7 +901,8 @@ void EditorModel::auto_trim_loop_job(const Zone& z, int mode)
     const SampleParam &pmode = param(12), &pstart = param(13), &pend = param(15), &plstart = param(16), &plend = param(18);
     status("Reading the wave " + juce::String(s.wave) + "…", true);
     const std::vector<int16_t> x = read_wave(s.wave);
-    const LoopPlan p = plan_trim_loop(x, mode, uint32_t(read_param(plstart, s.block)), uint32_t(read_param(plend, s.block)), read_param(pmode, s.block));
+    const int rate = std::max(1000, read_param(param(7), s.block));   // the sampling rate
+    const LoopPlan p = plan_trim_loop(x, mode, uint32_t(read_param(plstart, s.block)), uint32_t(read_param(plend, s.block)), read_param(pmode, s.block), rate, bpm);
     // in this order every value is inside the range the firmware allows when it gets it (a value outside is ignored): no loop
     // first, the end and the loop end out to the end of the wave, the starts, the loop end, the end, then the loop mode
     const int total = int(x.size());
@@ -850,7 +919,11 @@ void EditorModel::auto_trim_loop_job(const Zone& z, int mode)
                     read_param(plstart, got.block) == int(p.lstart) && read_param(plend, got.block) == int(p.lend);
     const juce::String points = juce::String(z.sample) + ": start " + juce::String(read_param(pstart, got.block)) + ", end " + juce::String(read_param(pend, got.block)) +
                                 ", loop " + juce::String(read_param(plstart, got.block)) + "–" + juce::String(read_param(plend, got.block)) + " of " +
-                                juce::String(total) + " words";
+                                juce::String(total) + " words" +
+                                (p.beats ? juce::String("; ") + (p.beats % 4 == 0 ? juce::String(p.beats / 4) + (p.beats == 4 ? " bar" : " bars")
+                                                                                  : juce::String(p.beats) + (p.beats == 1 ? " beat" : " beats")) +
+                                               " at " + juce::String(p.bpm, 2) + " BPM"
+                                         : juce::String());
     if (!ok) { status("The sampler did not take all of it: " + points, false); changed(); return; }
     const std::string no = program_for(z.sample);
     status("Program " + juce::String(no) + " \"" + juce::String(trim_name(z.sample.substr(0, 8))) + "\" is ready to play. " + points, false);
