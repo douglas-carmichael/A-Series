@@ -138,9 +138,11 @@ public:
             addAndMakeVisible(toggle_);
         } else if (max - min > 100000) {                // a number to type
             kind_ = Number;
-            number_.setText(value ? juce::String(*value) : juce::String(), false);
-            number_.setInputRestrictions(10, "-0123456789");
+            number_.setColour(juce::TextEditor::textColourId, INK);     // before the text: text keeps the colour it was put in with
+            number_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
             number_.setFont(body(14));
+            number_.setInputRestrictions(10, "-0123456789");
+            number_.setText(value ? juce::String(*value) : juce::String(), false);
             auto commit = [this] {
                 const int v = juce::jlimit(min_, max_, number_.getText().getIntValue());
                 number_.setText(juce::String(v), false);
@@ -215,6 +217,54 @@ private:
     juce::ComboBox combo_;
     juce::ToggleButton toggle_;
     juce::TextEditor number_;
+};
+
+// a full-width line of the Wave tab: a choice and a button which runs a tool on the selected sample (auto trim / loop, loop remix)
+class ToolRow : public juce::Component {
+public:
+    std::function<void(int, int)> on_run;             // (choice, second choice)
+    ToolRow(const juce::String& label, const juce::StringArray& choices, int& keep, const juce::StringArray& choices2, int& keep2, const juce::String& button)
+        : label_(label), keep_(keep), keep2_(keep2)
+    {
+        for (int i = 0; i < choices.size(); i++) box_.addItem(choices[i], i + 1);
+        box_.setSelectedId(keep + 1, juce::dontSendNotification);
+        box_.onChange = [this] { keep_ = box_.getSelectedId() - 1; };
+        addAndMakeVisible(box_);
+        if (!choices2.isEmpty()) {
+            for (int i = 0; i < choices2.size(); i++) box2_.addItem(choices2[i], i + 1);
+            box2_.setSelectedId(keep2 + 1, juce::dontSendNotification);
+            box2_.onChange = [this] { keep2_ = box2_.getSelectedId() - 1; };
+            addAndMakeVisible(box2_);
+        }
+        run_.setButtonText(button);
+        run_.onClick = [this] { if (on_run) on_run(keep_, keep2_); };
+        addAndMakeVisible(run_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        run_.setBounds(r.removeFromRight(220));
+        r.removeFromRight(12);
+        if (box2_.getNumItems() > 0) { box2_.setBounds(r.removeFromRight(130)); r.removeFromRight(8); }
+        box_.setBounds(r);
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    int& keep_;
+    int& keep2_;
+    juce::ComboBox box_, box2_;
+    juce::TextButton run_;
 };
 
 // a full-width line in the grid: a note, an "empty" message, an effect's head
@@ -823,6 +873,19 @@ struct EditorView::Impl {
         if (sit == model.samples.end()) return;
         const EditorModel::Bank* b = nullptr;
         if (!z.bank.empty()) { auto bit = model.banks.find(z.bank); if (bit != model.banks.end()) b = &bit->second; }
+        if (tab == "Wave" && z.bank.empty()) {
+            static int trim_mode = 1, unused = 0, remix_var = 0, remix_slices = 0;
+            auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop on zero crossings",
+                                                  juce::StringArray{"Trim the silence only", "Trim and loop the whole (beats, phrases)", "Trim and find a sustain loop (tones)"},
+                                                  trim_mode, juce::StringArray{}, unused, "Auto trim & loop");
+            trim->on_run = [this, z](int mode, int) { model.auto_trim_loop(z, mode); };
+            add_row(std::move(trim));
+            auto rmx = std::make_unique<ToolRow>("Loop remix: the loop cut into slices in a new order, some of them changed, as a new sample in place of this one",
+                                                 juce::StringArray{"Normal1", "Normal2", "Reverse1", "Reverse2", "Break", "LoFi", "Pitch", "Gate"}, remix_var,
+                                                 juce::StringArray{"8 slices", "16 slices"}, remix_slices, "Remix to a new sample");
+            rmx->on_run = [this, z](int var, int sl) { model.loop_remix(z, var, sl == 1 ? 16 : 8); };
+            add_row(std::move(rmx));
+        }
         for (const auto& p : ed::sample_params()) {
             if (tab != p.group) continue;
             const bool from_bank = b && model.bank_enabled(b, p.p2);
@@ -971,7 +1034,8 @@ struct EditorView::Impl {
             if (full) {
                 end_row();
                 if (c->getProperties()["fxbox"]) py += py ? 24 : 0;
-                const int h = dynamic_cast<FxHead*>(c.get()) ? 46 : dynamic_cast<TextRow*>(c.get()) && static_cast<TextRow*>(c.get())->empty_ ? 120 : 26;
+                const int h = c->getProperties().contains("h") ? int(c->getProperties()["h"])
+                            : dynamic_cast<FxHead*>(c.get()) ? 46 : dynamic_cast<TextRow*>(c.get()) && static_cast<TextRow*>(c.get())->empty_ ? 120 : 26;
                 c->setBounds(0, py, mw, h);
                 py += h + 4;
                 continue;
