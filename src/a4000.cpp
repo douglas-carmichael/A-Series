@@ -256,6 +256,9 @@ struct Board::Impl {
         const uint32_t base = 0xFFFF86C0 + 16 * ch;
         uint32_t sar = cpu->internal_r32(base), dar = cpu->internal_r32(base + 4), tcr = cpu->internal_r32(base + 8) & 0xFFFFFF;
         const uint32_t chcr = cpu->internal_r32(base + 12);
+        // the audio input: a channel whose count ran out (TE set) transfers nothing until the firmware sets it up again (SH-2 DMAC);
+        // otherwise its zero count reads as 2^24 transfers and the frames which arrive meanwhile are written past the end of the buffer
+        if (port == 0x00880000 && (chcr & 2)) return 0;
         if (tcr == 0) tcr = 0x1000000;                     // 0 means 2^24 transfers
         const int unit = 1 << ((chcr >> 3) & 3);           // TS: byte / word / long (byte expected for the FDC)
         const int dm = (chcr >> 14) & 3, sm = (chcr >> 12) & 3;
@@ -369,19 +372,39 @@ struct Board::Impl {
         // makes the board an effects processor.  The A5000's slave part adds its own into the same inputs (slave_sample, which runs first).
         ad_meli[0] = s32(s[0]) * 256; ad_meli[1] = s32(s[1]) * 256;
         if (!slave) { swp.set_meli(0, ad_meli[0]); swp.set_meli(1, ad_meli[1]); }
-        if (!(spf_reg[2] & 8)) return;    // DMA requests off
-        uint8_t buf[4] = {uint8_t(uint16_t(s[0]) >> 8), uint8_t(s[0]), uint8_t(uint16_t(s[1]) >> 8), uint8_t(s[1])};
-        const int n = fdc_dma(buf, 4, true, 0x00880000);
-        if (n > 0) spf_words += uint64_t(n / 2);
+        if (!(spf_reg[2] & 8)) { spf_fifo.clear(); return; }    // DMA requests off
+        // The SPF's FIFO: the frame waits there until the DMA takes it, so the frames which arrive while the firmware sets up its next
+        // block (or while a block ends in the middle of a frame) are not lost.  At most kSpfFifo frames wait, the oldest go first.
+        const uint8_t frame[4] = {uint8_t(uint16_t(s[0]) >> 8), uint8_t(s[0]), uint8_t(uint16_t(s[1]) >> 8), uint8_t(s[1])};
+        spf_fifo.insert(spf_fifo.end(), frame, frame + 4);
+        if (spf_fifo.size() > 4 * kSpfFifo) spf_fifo.erase(spf_fifo.begin(), spf_fifo.begin() + long(spf_fifo.size() - 4 * kSpfFifo));
+        uint8_t buf[4 * kSpfFifo];
+        const int avail = int(spf_fifo.size());
+        std::copy(spf_fifo.begin(), spf_fifo.end(), buf);
+        const int n = fdc_dma(buf, avail, true, 0x00880000);
+        if (n > 0) {
+            spf_fifo.erase(spf_fifo.begin(), spf_fifo.begin() + n);
+            spf_words += uint64_t(n / 2);
+        }
     }
+    const uint64_t kSpfSlice = uint64_t(opt.cpu_hz) * 16 / Board::kSampleRate;   // cycles of 16 frames: the slice while the A/D DMA runs
+    static constexpr int kSpfFifo = 64;   // frames the SPF's FIFO holds (its real depth is not known; more than a DMA set-up takes)
+    std::deque<uint8_t> spf_fifo;         // the bytes waiting for the DMA, as they go to memory (big-endian words, left first)
     u16 spf_read(offs_t a)
     {
         const int r = int(a >> 1) & 3;
-        if (r == 0) return 0;
+        if (r == 0) {
+            // the firmware reads the first frames of a block from the FIFO itself and lets the DMA take the rest
+            if (spf_fifo.size() < 2) return 0;
+            const u16 w = u16(spf_fifo[0] << 8 | spf_fifo[1]);
+            spf_fifo.erase(spf_fifo.begin(), spf_fifo.begin() + 2);
+            spf_words++;
+            return w;
+        }
         if (r == 3) {
             const uint64_t now = cpu->total_cycles();
             const bool frame = ((now * 2 * Board::kSampleRate / opt.cpu_hz) & 1) != 0;
-            return u16(frame ? 0x0100 : 0);
+            return u16((frame ? 0x0100 : 0) | (spf_fifo.empty() && (spf_reg[2] & 8) ? 0x0002 : 0));
         }
         return spf_reg[r];
     }
@@ -863,6 +886,10 @@ struct Board::Impl {
                 if (serial_pos[port] < serial_in[port].size() && serial_next[port] > now && serial_next[port] - now < chunk) chunk = serial_next[port] - now;
             if (ev && ev - now < chunk) chunk = ev - now;
             if (tmr != ~uint64_t(0) && tmr - now < chunk) chunk = tmr - now;
+            // While the A/D converter's DMA runs (recording, the REC page's input), the frames are made in short steps: a longer slice
+            // makes many frames at once after it (swp_catch_up), several DMA blocks before the firmware has taken the end of the first one,
+            // which loses or repeats whole blocks of the recording.
+            if ((spf_reg[2] & 8) && chunk > kSpfSlice) chunk = kSpfSlice;
             const uint64_t irq_before = irq_raised;
             int done;
             if (opt.idle_skip && in_idle()) {
