@@ -107,9 +107,10 @@ public:
     void import_files(std::vector<juce::File> files, const std::string& prog_no, int key);
     bool reading_params(const std::string& prog_no) const { return reading_pp_ == prog_no; }
     // reads the zone's wave from the sampler and sets its start, end and loop: 0 trims the silence, 1 also loops the whole of what is
-    // left (beats, phrases), 2 also finds a sustain loop (tones); then puts the sample into a new program named after it, ready to play
-    enum AutoMode { TrimOnly = 0, LoopWhole = 1, SustainLoop = 2 };
-    void auto_trim_loop(const Zone& z, int mode);
+    // left (phrases), 2 also finds a sustain loop (tones), 3 loops whole 4/4 bars from the first hit (beats) at `bpm` (0: the tempo
+    // found in the sound); then puts the sample into a new program named after it, ready to play
+    enum AutoMode { TrimOnly = 0, LoopWhole = 1, SustainLoop = 2, LoopBars = 3 };
+    void auto_trim_loop(const Zone& z, int mode, int bpm = 0);
     // the loop (or the whole sample without one) cut into `slices` and put together again in another order, some slices changed as
     // `variation` says (as the sampler's LoopRmx page: 0 Normal1, 1 Normal2, 2 Reverse1, 3 Reverse2, 4 Break, 5 LoFi, 6 Pitch, 7 Gate);
     // the result comes in as a new looped sample which takes the place of the original in the program (the original stays in memory)
@@ -151,7 +152,7 @@ private:
     std::vector<int16_t> read_wave(const std::string& wave);   // the wave dump (WD): the 16-bit words of a wave
     void send_bulk(const std::string& kind, const std::string& name, const Bytes& data);   // a bulk dump to the sampler (Bulk Protect off)
     std::string program_for(const std::string& sample);   // a new program (the first empty one) named after the sample, with only it
-    void auto_trim_loop_job(const Zone& z, int mode);
+    void auto_trim_loop_job(const Zone& z, int mode, int bpm);
     void loop_remix_job(const Zone& z, int variation, int slices);
     std::string run_keys(const std::vector<std::string>& steps, int timeout_ms);   // a key script to its end: "" or what failed
     void rename_sample_job(const std::string& from, const std::string& to);
