@@ -1,5 +1,7 @@
 #include "EditorModel.h"
 
+#include "NameFont.h"
+
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 
@@ -1376,6 +1378,114 @@ void EditorModel::loop_remix_job(const Zone& z, int variation, int slices)
     status(juce::String(nn) + ": " + juce::String(kVar[std::clamp(variation, 0, 7)]) + " remix of " + juce::String(z.sample) + " in " + juce::String(slices) +
                " slices; " + juce::String(z.sample) + " is still in memory",
            false);
+}
+
+std::string EditorModel::run_keys(const std::vector<std::string>& steps, int timeout_ms)
+{
+    proc.ed_keys(steps);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::string fail;
+    int st;
+    while ((st = proc.ed_keys_state(fail)) == 0) {
+        if (quit_) throw Fail("closed");
+        if (std::chrono::steady_clock::now() > end) return "time";
+        sleep_ms(20);
+    }
+    return st < 0 ? (fail.empty() ? "?" : fail) : "";
+}
+
+void EditorModel::rename_sample(const std::string& from, const std::string& to)
+{
+    job([this, from, to] { Turbo t(proc); rename_sample_job(from, to); changed(); });
+}
+
+void EditorModel::rename_sample_job(const std::string& from, const std::string& to_in)
+{
+    const std::string to = trim_name(to_in);
+    if (to == from) return;
+    if (!namefont::typeable(to))
+        throw Fail("A sample name has 1 to 16 characters: letters, digits, spaces and punctuation (no backslash).");
+    if (!namefont::typeable(from)) throw Fail(from + ": the sampler's Rename dialog cannot show this name");
+    // PLAY-SmpSel lists the samples and sample banks in ASCII order: knob 2 from the top of the list down to the sample
+    std::vector<std::string> list;
+    auto pad = [](std::string s) { s.resize(16, ' '); return s; };
+    bool found = false;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (const auto& o : objects) {
+            if (o.type != 16 && o.type != 17) continue;
+            if (o.name == to) throw Fail("There is already a sample or sample bank named " + to + ".");
+            if (o.type == 16 && o.name == from) found = true;
+            list.push_back(pad(o.name));
+        }
+    }
+    if (!found) throw Fail("no sample " + from + " in the sampler's memory");
+    std::sort(list.begin(), list.end());
+    const int idx = int(std::find(list.begin(), list.end(), pad(from)) - list.begin());
+    status("Renaming the sample " + juce::String(from) + " to " + juce::String(to) + "…", true);
+    // the dialog must show the sample before anything is typed, and the new name before OK; otherwise it is cancelled
+    std::vector<std::string> steps = {"PLAY", "W400", "T:SmpSel:F2", "W400", "E1:-300", "W400"};
+    namefont::turns(steps, 1, idx);
+    for (const char* st : {"W600", "E4:8", "W500", "KNOB5"}) steps.push_back(st);
+    steps.push_back("C:Name=" + namefont::hex(from) + ":W100:3000");
+    for (auto& st : namefont::type_name(from, to)) steps.push_back(std::move(st));
+    steps.push_back("C:Name=" + namefont::hex(to) + ":KNOB5:3000");
+    for (const char* st : {"W1000", "PLAY", "W400"}) steps.push_back(st);
+    const std::string fail = run_keys(steps, 60000);
+    if (!fail.empty()) {
+        run_keys({"C:RenameDlg:KNOB4:800", "W500", "PLAY", "W300"}, 10000);   // (CANCEL, if the dialog is open)
+        if (fail == "Name=" + namefont::hex(from)) throw Fail("the sampler's Rename dialog did not show " + from + ": nothing renamed");
+        if (fail == "Name=" + namefont::hex(to)) throw Fail("the new name did not come out as typed: nothing renamed");
+        throw Fail(fail == "time" ? "the sampler's Rename dialog did not finish" : "the sampler's " + fail + " page did not come up");
+    }
+    // the object list says whether it took
+    const Bytes ol = request_bulk("OL", "Object List");
+    bool has_to = false, has_from = false;
+    for (size_t k = 0; k + 17 <= ol.size(); k += 17) {
+        if (ol[k] != 16) continue;
+        const std::string n = trim_name(dec(&ol[k + 1], 16));
+        has_to = has_to || n == to;
+        has_from = has_from || n == from;
+    }
+    if (!has_to || has_from) throw Fail("the sampler did not rename " + from);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (auto& o : objects) if (o.type == 16 && o.name == from) o.name = to;
+        auto it = samples.find(from);
+        if (it != samples.end()) { Sample sm = std::move(it->second); samples.erase(it); samples[to] = std::move(sm); }
+        for (auto& pr : programs) for (auto& e : pr.second.entries) if (e.type == 16 && e.name == from) e.name = to;
+        for (auto& b : banks) for (auto& mm : b.second.members) if (mm == from) mm = to;
+        if (sel.sample == from) sel.sample = to;
+    }
+    status("The sample " + juce::String(from) + " is now " + juce::String(to) + ".", false);
+}
+
+void EditorModel::rename_program(const std::string& prog_no, const std::string& to)
+{
+    job([this, prog_no, to] { rename_program_job(prog_no, to); changed(); });
+}
+
+void EditorModel::rename_program_job(const std::string& prog_no, const std::string& to_in)
+{
+    const std::string to = trim_name(to_in);
+    if (!namefont::typeable(to, 8))
+        throw Fail("A program name has 1 to 8 characters: letters, digits, spaces and punctuation (no backslash).");
+    status("Renaming program " + juce::String(prog_no) + " to " + juce::String(to) + "…", true);
+    // the name, which a parameter change cannot set: the program's own dump sent back with it
+    Bytes d = request_bulk("PG", prog_no);
+    if (d.size() < 408) throw Fail("program " + prog_no + ": a short dump");
+    const Bytes nm = enc(to, 8);
+    std::copy(nm.begin(), nm.end(), d.begin() + 64);
+    send_bulk("PG", prog_no, d);
+    read_program(prog_no);
+    std::string now;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto it = programs.find(prog_no);
+        if (it != programs.end()) now = it->second.name;
+    }
+    if (now != to) throw Fail("program " + prog_no + " did not take the name (is the sampler's Bulk Protect on?)");
+    status("Program " + juce::String(prog_no) + " is now " + juce::String(to) + ".", false);
 }
 
 }  // namespace aseries

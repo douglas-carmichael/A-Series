@@ -114,6 +114,10 @@ public:
     // `variation` says (as the sampler's LoopRmx page: 0 Normal1, 1 Normal2, 2 Reverse1, 3 Reverse2, 4 Break, 5 LoFi, 6 Pitch, 7 Gate);
     // the result comes in as a new looped sample which takes the place of the original in the program (the original stays in memory)
     void loop_remix(const Zone& z, int variation, int slices);
+    // a sample renamed (up to 16 characters) through the firmware's own Rename dialog, which keeps it where programs and banks use it;
+    // a program renamed (up to 8) by its dump sent back with the new name
+    void rename_sample(const std::string& from, const std::string& to);
+    void rename_program(const std::string& prog_no, const std::string& to);
 
     std::function<void()> on_change;                   // message thread: render again
     std::function<void(const juce::String&, bool)> on_status;   // message thread: text, busy
@@ -149,6 +153,9 @@ private:
     std::string program_for(const std::string& sample);   // a new program (the first empty one) named after the sample, with only it
     void auto_trim_loop_job(const Zone& z, int mode);
     void loop_remix_job(const Zone& z, int variation, int slices);
+    std::string run_keys(const std::vector<std::string>& steps, int timeout_ms);   // a key script to its end: "" or what failed
+    void rename_sample_job(const std::string& from, const std::string& to);
+    void rename_program_job(const std::string& prog_no, const std::string& to);
 
     Processor& proc;
     std::string model_ = "0474";
