@@ -9,6 +9,7 @@
 #include <future>
 #include <set>
 
+#include "NameFont.h"
 #include "PluginEditor.h"
 #include "a4000.hpp"
 #include "aieb1.hpp"
@@ -1309,9 +1310,27 @@ bool lcd_rows(const rs7000lcd::Frame& f, const char* const* rows, int n, int x0,
         }
     return true;
 }
+// n characters of the Rename dialog's font at (x0, y0), 8 pixels apart; a cell that is none of them reads as '\x01'
+std::string lcd_text(const rs7000lcd::Frame& f, int x0, int y0, int n)
+{
+    std::string s;
+    if (f.width < x0 + 8 * n || f.height < y0 + 9) return s;
+    for (int c = 0; c < n; c++) {
+        uint8_t g[9];
+        for (int y = 0; y < 9; y++) {
+            g[y] = 0;
+            for (int x = 0; x < 8; x++) if (f.at(x0 + 8 * c + x, y0 + y)) g[y] = uint8_t(g[y] | (0x80 >> x));
+        }
+        char ch = '\x01';
+        for (int i = 0; i < 94; i++) if (std::memcmp(g, namefont::kNameGlyph[i], 9) == 0) { ch = namefont::kNameRing[i]; break; }
+        s += ch;
+    }
+    return s;
+}
 }  // namespace
 
-// what the key script checks on the LCD: page titles (x 26-89, y 3-11), the import question (x 0-159, y 57-66) and the "4 IMPORT"
+// what the key script checks on the LCD: page titles (x 26-89, y 3-11; Disk, Import, SmpSel), the Rename dialog and the name in it
+// (NameFont.h), the import question (x 0-159, y 57-66) and the "4 IMPORT"
 // label (a file, not a folder line, is selected), so that a key is pressed only where it does what the script means (FINDINGS 22)
 bool Processor::ed_screen(Engine& e, const std::string& what)
 {
@@ -1329,12 +1348,21 @@ bool Processor::ed_screen(Engine& e, const std::string& what)
         "ddff7770f7fc3fe77ffffffffffffffdffffdfff", "ddff277777fddff77fffffffffffffffffffdfff", "ddff577777fdd7776ff56187f4e38e3ddd8e1fff",
         "ddff777777fc37775ff55d7ff35d75dddd75dfff", "ddff777777fdd7771ff55d8ff7c17c1ddd05dfff", "dfff777777fdd6776ff559f7f7df75fdeb7ddcff",
         "ddff7770f7fc397777fae50ff7e18e1df7861cff"};
+    static const char* const smpsel[9] = {"c81c88070001c018", "2822880880022008", "2822880800020008", "2822500834f20708", "c83e23e72a89c888",
+                                          "08222000aa882f88", "08222000aaf02808", "08222008aa822808", "0fa220072a81c708"};
     const rs7000lcd::Frame f = e.board->lcd_frame();
     if (what == "Disk") return lcd_rows(f, disk, 9, 26, 3, 64);
     if (what == "Import") return lcd_rows(f, import, 9, 26, 3, 64);
     if (what == "ImportFile") return lcd_rows(f, ask, 10, 0, 57, 160);
     if (what == "ImportLabel") return lcd_rows(f, label, 8, 200, 72, 40);
     if (what == "BulkBox") return lcd_rows(f, box, 10, 0, 57, 160);
+    if (what == "SmpSel") return lcd_rows(f, smpsel, 9, 26, 3, 64);
+    if (what == "RenameDlg") return lcd_text(f, 10, namefont::kY, 6) == "Rename";
+    if (what.rfind("Name=", 0) == 0) {                 // Name=<hex>: the Rename dialog shows this name
+        std::string want = namefont::unhex(what.substr(5));
+        want.resize(namefont::kWidth, ' ');
+        return lcd_text(f, namefont::kX, namefont::kY, namefont::kWidth) == want;
+    }
     return false;
 }
 

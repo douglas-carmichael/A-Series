@@ -267,6 +267,48 @@ private:
     juce::TextButton run_;
 };
 
+// a full-width line in the grid: a name to type and a button that renames (the sample's or the program's)
+class NameRow : public juce::Component {
+public:
+    std::function<void(const juce::String&)> on_run;
+    NameRow(const juce::String& label, const juce::String& name, int max_len, const juce::String& button) : label_(label)
+    {
+        // what the sampler's Rename dialog can show: printable ASCII but the backslash
+        name_.setInputRestrictions(max_len, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+        name_.setFont(body(15));
+        name_.setColour(juce::TextEditor::textColourId, INK);
+        name_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
+        name_.setText(name, false);
+        name_.onReturnKey = [this] { run_.triggerClick(); };
+        addAndMakeVisible(name_);
+        run_.setButtonText(button);
+        run_.onClick = [this] { if (on_run) on_run(name_.getText()); };
+        addAndMakeVisible(run_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        run_.setBounds(r.removeFromRight(220));
+        r.removeFromRight(12);
+        name_.setBounds(r.removeFromLeft(std::min(r.getWidth(), 320)));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    juce::TextEditor name_;
+    juce::TextButton run_;
+};
+
 // a full-width line in the grid: a note, an "empty" message, an effect's head
 class TextRow : public juce::Component {
 public:
@@ -873,6 +915,12 @@ struct EditorView::Impl {
         if (sit == model.samples.end()) return;
         const EditorModel::Bank* b = nullptr;
         if (!z.bank.empty()) { auto bit = model.banks.find(z.bank); if (bit != model.banks.end()) b = &bit->second; }
+        if (tab == "Mapping") {
+            auto nm = std::make_unique<NameRow>("Sample name (up to 16 characters); programs and banks that use the sample keep it",
+                                                juce::String(z.sample), 16, "Rename sample");
+            nm->on_run = [this, from = z.sample](const juce::String& t) { model.rename_sample(from, t.toStdString()); };
+            add_row(std::move(nm));
+        }
         if (tab == "Wave" && z.bank.empty()) {
             static int trim_mode = 1, unused = 0, remix_var = 0, remix_slices = 0;
             auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop on zero crossings",
@@ -937,6 +985,11 @@ struct EditorView::Impl {
                 }
             }
             return;
+        }
+        if (tab == "Program") {
+            auto nm = std::make_unique<NameRow>("Program name (up to 8 characters)", juce::String(pit->second.name), 8, "Rename program");
+            nm->on_run = [this, pn](const juce::String& t) { model.rename_program(pn, t.toStdString()); };
+            add_row(std::move(nm));
         }
         if (tab == "MIDI") {
             auto n = std::make_unique<TextRow>("Per MIDI channel: whether the program resets controllers, and whether note-ons toggle notes on and off.", false);
