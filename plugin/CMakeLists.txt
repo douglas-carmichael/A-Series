@@ -122,6 +122,9 @@ if(ASERIES_CLAP)
   clap_juce_extensions_plugin(TARGET ASeries
     CLAP_ID "${ASERIES_CLAP_ID}"
     CLAP_FEATURES ${ASERIES_CLAP_FEAT})
+  # the processor tells the CLAP wrapper which input is the main one (the instrument's audio input is a side chain)
+  target_link_libraries(ASeries PRIVATE clap_juce_extensions)
+  target_compile_definitions(ASeries PRIVATE ASERIES_CLAP_EXT=1)
 endif()
 
 if(UNIX AND NOT APPLE)

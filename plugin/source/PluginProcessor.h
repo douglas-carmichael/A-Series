@@ -26,6 +26,9 @@
 #include "DacModel.h"
 #include "EncMidi.h"
 #include "Media.h"
+#if ASERIES_CLAP_EXT
+#include <clap-juce-extensions/clap-juce-extensions.h>
+#endif
 
 namespace a4000 { class Board; }
 
@@ -64,10 +67,20 @@ struct PanelEvent {
     int a = 0, b = 0;                                  // Key: code 0..18, down; Enc: index, delta; KnobPush: index
 };
 
-class Processor : public juce::AudioProcessor {
+class Processor : public juce::AudioProcessor
+#if ASERIES_CLAP_EXT
+    , public clap_juce_extensions::clap_juce_audio_processor_capabilities
+#endif
+{
 public:
     Processor();
     ~Processor() override;
+
+#if ASERIES_CLAP_EXT
+    // CLAP: the instrument's audio input ("Audio In") is a side chain, not its main input, so that hosts offer it as one (a main input
+    // of an instrument gets the instrument track's own audio, which is silent); A-Series FX keeps it as its main input.
+    bool isInputMain(int input) override { return !JucePlugin_IsSynth && input == 0; }
+#endif
 
     // ---- juce::AudioProcessor ----
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
