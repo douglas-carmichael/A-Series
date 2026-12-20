@@ -854,8 +854,13 @@ void EditorModel::send_bulk(const std::string& kind, const std::string& name, co
         msg.push_back(uint8_t(ck & 127));
     }
     msg.push_back(0xF7);
+    const int boxes = proc.ed_boxes_done();
     midi(msg);
-    sleep_ms(1500);                                    // (the firmware stores it and shows its box, which is confirmed meanwhile)
+    // the firmware stores it (2 s for a program), then shows its box, which is confirmed: on when the box has gone again (a request
+    // while it stores goes unanswered); without a box (Bulk Protect on, say) on after 12 s
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (proc.ed_boxes_done() == boxes && std::chrono::steady_clock::now() < end && !quit_) sleep_ms(20);
+    sleep_ms(200);
 }
 
 std::string EditorModel::program_for(const std::string& sample)

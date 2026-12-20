@@ -161,6 +161,7 @@ public:
     void ed_detach_disk();                              // (off the bus again once the import is done)
     void ed_keys(std::vector<std::string> steps);       // a key script (build/aseries's ed-keys); then ed_keys_state
     int ed_keys_state(std::string& fail) const;         // 0 running, 1 done, -1 failed (fail: what did not come up)
+    int ed_boxes_done() const { return ed_boxes_done_.load(); }   // "MIDI Bulk was received." boxes confirmed and gone so far
     void play_note(int key, bool on);                   // the editor's keyboard: MIDI channel 1 into MIDI IN A
     // fast transfers: while the editor reads the sampler's memory (or brings files in) the machine runs as fast as it can, as for a
     // disk (Settings::fast_load); each turbo(true) is matched by a turbo(false)
@@ -214,6 +215,7 @@ private:
     std::mutex ed_m_;
     std::vector<uint8_t> ed_in_;                        // MIDI OUT for the editor
     std::atomic<int> ed_keys_state_{1};
+    std::atomic<int> ed_boxes_done_{0};
     std::string ed_keys_fail_;                          // guarded by ed_m_
     std::atomic<int> ed_disk_id_{-1};
     std::atomic<bool> a5000_{false};

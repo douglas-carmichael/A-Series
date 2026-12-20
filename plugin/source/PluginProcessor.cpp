@@ -112,7 +112,7 @@ struct Processor::Engine {
     std::vector<KeyUp> ed_key_up;
     int ed_step_tries = 0;
     uint64_t ed_step_since = 0;
-    double ed_last_box = -1;
+    double ed_last_box = -1, ed_box_seen = -1, ed_box_pushed = -1;   // the bulk box: last look, since when it shows, when knob 5 went
     std::vector<int16_t> pcm = std::vector<int16_t>(2 * 4096);
     std::vector<float> ch;                             // one channel of the fifo for the resampler
 };
@@ -1442,10 +1442,24 @@ void Processor::ed_tick(Engine& e)
         e.ed_keys_on = false; e.ed_keys.clear(); e.ed_key_pos = 0;
         ed_keys_state_ = 1;
     }
-    // the editor's transfers: the "MIDI Bulk was received." box confirmed with knob 5 (one push, then time for the screen)
-    if (e.ed_mode && e.machine_s - e.ed_last_box > 0.7 && !e.knob_release[4] && ed_screen(e, "BulkBox")) {
+    // the editor's transfers: the "MIDI Bulk was received." box confirmed with knob 5, once, when it has stood for 0.3 s; a second push
+    // while the firmware still stores the bulk is taken on the page under the box and leaves the firmware waiting, so the box gets another
+    // only when it comes up again (or still stands 3 s after the push). Looked at every 50 ms.
+    if (e.ed_mode && e.machine_s - e.ed_last_box >= 0.05) {
         e.ed_last_box = e.machine_s;
-        if (key_named("KNOB5", row, bit)) { b.set_key(row, bit, true); e.knob_release[4] = b.cycles() + ms * 150; }
+        if (!ed_screen(e, "BulkBox")) {
+            if (e.ed_box_pushed >= 0) ed_boxes_done_++;
+            e.ed_box_seen = e.ed_box_pushed = -1;
+        }
+        else {
+            if (e.ed_box_seen < 0) e.ed_box_seen = e.machine_s;
+            const bool due = e.ed_box_pushed < 0 ? e.machine_s - e.ed_box_seen >= 0.3 : e.machine_s - e.ed_box_pushed >= 3.0;
+            if (due && !e.knob_release[4] && key_named("KNOB5", row, bit)) {
+                b.set_key(row, bit, true);
+                e.knob_release[4] = b.cycles() + ms * 150;
+                e.ed_box_pushed = e.machine_s;
+            }
+        }
     }
 }
 
