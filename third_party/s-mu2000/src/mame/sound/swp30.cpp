@@ -2153,6 +2153,7 @@ void swp30_device::reset()
 	m_filter_cur.fill(0);
 	m_filter2_cur.fill(0);
 	m_peg_reached.fill(0);
+	m_stage_port = 0;   // (not in the saved state: the firmware writes it before every read)
 	for(auto &f : m_filter)
 		f.clear();
 	for(auto &i : m_iir1)
@@ -2276,6 +2277,11 @@ u16 swp30_device::read16(offs_t addr)
 	case 0x1ce: return keyon_mask_r<1>();
 	case 0x1cf: return keyon_mask_r<0>();
 	case 0x20e: return keyon_r();
+	case 0x24e: return m_stage_port;
+	case 0x28e: return stage_mask_r(3);
+	case 0x28f: return stage_mask_r(2);
+	case 0x2ce: return stage_mask_r(1);
+	case 0x2cf: return stage_mask_r(0);
 	case 0x40f: return meg_prg_address_r();
 	case 0x44e: return meg_prg_r<0>();
 	case 0x44f: return meg_prg_r<1>();
@@ -2404,6 +2410,7 @@ void swp30_device::write16(offs_t addr, u16 data)
 	case 0x1ce: keyon_mask_w<1>(data); return;
 	case 0x1cf: keyon_mask_w<0>(data); return;
 	case 0x20e: keyon_w(data); return;
+	case 0x24e: m_stage_port = data; return;   // A4000 patch: which stage mask 0x28E.. read (stage_mask_r)
 	case 0xa4e:
 		// A4000 patch: sy52.  The A4000 firmware sets sy50 / sy51 / sy52 to 0x40 / 0x40 / 0x7f before it rewrites an effect's MEG program,
 		// constants and offsets or clears the reverb RAM, and back to 0x5a / 0x27 / 0x5a after (docs/FINDINGS.md 20).  Modelled as a hold:
@@ -3204,6 +3211,33 @@ u16 swp30_device::internal_r()
 	logerror("internal_r port %x channel %02x sample %d\n", m_internal_adr >> 8, m_internal_adr & 0x1f, m_meg->m_sample_counter);
 
 	return 0;
+}
+
+// A4000 patch: the A4000 firmware does not ask each channel through the internal port (0x04E / 0x04F) whether its pitch EG or its
+// filter glide has reached the target it was given; it writes the port to 0x24E and reads all 64 channels at once from 0x2CF (0-15),
+// 0x2CE (16-31), 0x28F (32-47) and 0x28E (48-63), bit = channel & 15, every 10 ms (0x1699EA, called from 0xE9C54 with 4 for the
+// pitch EG and 2 for the filter EG).  Where a channel's bit is set it writes that EG's next stage (0xE9784 / 0xE9864: decay after
+// attack, then nothing until key-off).  Read as 0, the firmware never left the attack: the decay to the sustain level never ran.
+bool swp30_device::stage_reached(int chan, int port) const
+{
+	switch(port) {
+	case 4:
+		return m_peg_reached[chan] != 0;
+	case 2:
+		// the filter glide: both stages where they were sent (filter_block::step)
+		return m_filter_cur[chan] == u32(m_filter[chan].m_filter_1_a & 0x7ff) << 16 &&
+			m_filter2_cur[chan] == filter_block::filter_2_target(m_filter[chan].m_filter_2_a);
+	}
+	return false;
+}
+
+u16 swp30_device::stage_mask_r(int group) const
+{
+	u16 mask = 0;
+	for(int k = 0; k < 16; k++)
+		if(stage_reached(group * 16 + k, m_stage_port))
+			mask |= 1 << k;
+	return mask;
 }
 
 

@@ -532,6 +532,11 @@ private:
 	std::array<u32, 0x40> m_filter_cur = {};   // S-MU2000: filter 1's gliding cutoff (<< 16)
 	std::array<s32, 0x40> m_filter2_cur = {};  // S-MU2000: filter 2's; a cutoff of 0 goes to 0x800 below 0 (<< 16)
 	std::array<u8,  0x40> m_peg_reached = {};
+	// A4000 patch: the stage masks.  The A4000 firmware writes a port number to 0x24E (4: the pitch EG, 2: the filter glide) and
+	// reads 0x2CF / 0x2CE / 0x28F / 0x28E: one bit a channel (0-15, 16-31, 32-47, 48-63), set when that EG has reached its target
+	u16 m_stage_port = 0;
+	bool stage_reached(int chan, int port) const;
+	u16 stage_mask_r(int group) const;
 public:
 	// **ピッチ EG が目標に着いたか**。firmware は内部レジスタ 4 の bit14 で
 	// これを見て次の段へ進む（0x12B81C）。native の口も同じものを見る
