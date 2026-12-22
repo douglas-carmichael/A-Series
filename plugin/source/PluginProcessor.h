@@ -160,13 +160,18 @@ public:
     void ed_receive(std::vector<uint8_t>& out);         // MIDI OUT collected for the editor (appended)
     bool is_a5000() const { return a5000_.load(); }
     bool running() const { return status_.load() == Status::Running; }
-    int ed_free_id() const;                             // a SCSI id for the transfer disk: 5, else 3, 2, 1 (-1: none)
+    int ed_free_id() const;                             // a SCSI id for the transfer disk: the highest free of 6, 5, 3, 2 (-1: none)
     void ed_attach_disk(int id, std::shared_ptr<std::vector<uint8_t>> image);   // the editor's transfer disk, for its import only
     void ed_detach_disk();                              // (off the bus again once the import is done)
     void ed_keys(std::vector<std::string> steps);       // a key script (build/aseries's ed-keys); then ed_keys_state
     int ed_keys_state(std::string& fail) const;         // 0 running, 1 done, -1 failed (fail: what did not come up)
     int ed_boxes_done() const { return ed_boxes_done_.load(); }   // "MIDI Bulk was received." boxes confirmed and gone so far
-    void play_note(int key, bool on);                   // the editor's keyboard: MIDI channel 1 into MIDI IN A
+    void play_program(int n);                           // 0..127, as a program change on MIDI channel 1: what play_note plays
+    void play_note(int key, bool on, int velocity = 100);   // the editor's keyboard: MIDI channel 1 into MIDI IN A
+    // for the editor's keyboard and meter: the notes sounding (the host's and the editor's) and the output's peaks since last asked
+    bool note_held(int key) const { return (notes_[size_t(key >> 5)].load() >> (key & 31)) & 1; }
+    bool quiet() const;                                 // no note held and nothing heard for half a second: running ahead is not noticed
+    float take_peak(int ch) { return peak_[size_t(ch)].exchange(0.0f); }
     // fast transfers: while the editor reads the sampler's memory (or brings files in) the machine runs as fast as it can, as for a
     // disk (Settings::fast_load); each turbo(true) is matched by a turbo(false)
     void turbo(bool on) { turbo_req_ += on ? 1 : -1; }
@@ -189,10 +194,15 @@ public:
     look::Look fb_look() const { return {fb_contrast.load(), fb_hue.load(), fb_inv.load()}; }
     void set_look(bool fb, look::Look l);
     void remember_look();                              // the current look into the settings file: the start of new instances
-    std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1200}, ed_h{760}, ed_size{100};
+    std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1280}, ed_h{820}, ed_size{100};
+    std::atomic<int> ed_split{46};                     // the editor: how much of its height the map has (%)
     std::atomic<int> set_size{0};                      // Settings' window: its Size in % (0: as the panel, the first time)
 
 private:
+    void note_seen(int key, bool on);
+    std::array<std::atomic<uint32_t>, 4> notes_{};
+    std::array<std::atomic<float>, 2> peak_{};
+    std::atomic<int64_t> loud_ms_{0};
     static BusesProperties make_buses();               // the main pair and the AIEB1's four (Multiple Audio Out)
     struct Engine;
     using Command = std::function<void(Engine&)>;
@@ -225,6 +235,7 @@ private:
     std::atomic<int> ed_boxes_done_{0};
     std::string ed_keys_fail_;                          // guarded by ed_m_
     std::atomic<int> ed_disk_id_{-1};
+    std::atomic<int> scsi_own_{7};                     // the sampler's own SCSI id, as last published
     std::atomic<bool> a5000_{false};
     std::atomic<int> turbo_req_{0};
     std::atomic<bool> loading_{false};

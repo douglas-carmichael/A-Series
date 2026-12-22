@@ -95,6 +95,7 @@ public:
     bool attach_scsi_cd(int id, std::shared_ptr<CdImage> cd);
     const std::map<uint64_t, std::vector<uint8_t>> *scsi_overlay(int id) const;
     void detach_scsi(int id);
+    int scsi_own_id() const;                                         // the sampler's own id (SelfID, 6 by default): no disk can be there
     const std::vector<uint8_t> *scsi_image(int id) const;
     bool scsi_dirty(int id) const;
     void scsi_clean(int id);

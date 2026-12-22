@@ -913,3 +913,17 @@ sets the size from the new width, and its height is no longer held to the panel'
   every licence; the Linux binaries need glibc 2.38.  Not verified here: the macOS job (no Mac).
 * [V] The test hosts' default notes stay silent on Linux and Windows alike (and in `aseries_boot` with the same firmware and
   EEPROM: the bytes arrive, no voice starts), so that is the test machine's state, not a platform difference.
+
+## 38. The rebuilt editor; three editor bugs (2026-12-21)
+
+* **The transfer disk on the sampler's own SCSI id [V].**  Section 35's order (6, 5, 3, 2) picked id 6, which is the sampler's own by
+  default (SelfID): DISK-Disk shows "YAMAHA :A5000" there and nothing can be mounted, so every import failed on a machine with factory
+  settings ("the sampler did not ask to import a file").  The id is now read from the SPC (Mb89352::own_id) and left out, in the
+  plug-in and in build/aseries.  [V, A5000 from an empty settings folder: four WAVs in through id 5]
+* **Programs missing from Read memory [V].**  The object list (OL) gives programs 001-128 first and the samples after them; only what a
+  program was loaded with follows it.  A program made on the sampler, or by the editor, therefore looked empty, and 128 always looked
+  used.  The plug-in now reads the PG dump of every program (about a second of machine time each: those in the list and the one shown
+  first, the others in the background, running ahead while nothing sounds; 8 s here).  The page's editor still goes by the list.
+* **The editor's keyboard played the panel's program.**  It now sends a program change (channel 1) when a program is opened in the
+  editor or first played from it.
+* The MIDI page's labels all read "A00": tools/gen_editor_data.js replaced String() with a marker that gave nothing.

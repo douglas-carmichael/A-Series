@@ -557,6 +557,7 @@ void Processor::publish(Engine& e, bool force)
     const int w = std::min(f.width, 320), h = std::min(f.height, 80);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) lcd[size_t(y * 320 + x)] = f.at(x, y) ? 1 : 0;
+    scsi_own_ = e.board->scsi_own_id();
     const uint32_t leds = ~uint32_t(e.board->latch(0xB)) & 0x3FFFu;
     const bool busy = (e.board->fdc_control() & 0x30) == 0x20;
     std::lock_guard<std::mutex> l(out_m_);
@@ -734,6 +735,8 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         const auto msg = m.getMessage();
         // a controller learned by an encoder (or being learned) turns it and does not reach the sampler
         if (msg.isController() && enc_midi.process(msg.getChannel() - 1, msg.getControllerNumber(), msg.getControllerValue(), enc_d)) continue;
+        if (msg.isNoteOnOrOff()) note_seen(msg.getNoteNumber(), msg.isNoteOn());
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff()) for (auto& w : notes_) w = 0;
         if (msg.isSysEx() || msg.getRawDataSize() > 0)
             events.emplace_back(m.samplePosition, std::string(reinterpret_cast<const char*>(msg.getRawData()), size_t(msg.getRawDataSize())));
     }
@@ -844,7 +847,12 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
             au_fade_in_--;
         }
     }
-    for (int c = 0; c < std::min(2, nch); c++) au_last_[c] = buffer.getReadPointer(c)[n - 1];
+    for (int c = 0; c < std::min(2, nch); c++) {
+        au_last_[c] = buffer.getReadPointer(c)[n - 1];
+        const float pk = buffer.getMagnitude(c, 0, n);
+        if (pk > peak_[size_t(c)].load()) peak_[size_t(c)] = pk;
+        if (pk > 0.0003f) loud_ms_ = now_ms();         // (-70 dB)
+    }
     e.fifo.erase(e.fifo.begin(), e.fifo.begin() + 2 * std::min(used, avail));
 }
 
@@ -1301,6 +1309,7 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     t.setProperty("ed_w", ed_w.load(), nullptr);
     t.setProperty("ed_h", ed_h.load(), nullptr);
     t.setProperty("ed_size", ed_size.load(), nullptr);
+    t.setProperty("ed_split", ed_split.load(), nullptr);
     t.setProperty("set_size", set_size.load(), nullptr);
     t.setProperty("lcd_contrast", lcd_contrast.load(), nullptr);
     t.setProperty("lcd_hue", lcd_hue.load(), nullptr);
@@ -1331,8 +1340,9 @@ void Processor::setStateInformation(const void* data, int size)
     editor_on = bool(t.getProperty("editor", false));
     ed_x = int(t.getProperty("ed_x", -1));
     ed_y = int(t.getProperty("ed_y", -1));
-    ed_w = int(t.getProperty("ed_w", 1200));
-    ed_h = int(t.getProperty("ed_h", 760));
+    ed_w = int(t.getProperty("ed_w", 1280));
+    ed_h = int(t.getProperty("ed_h", 820));
+    ed_split = int(t.getProperty("ed_split", 46));
     ed_size = int(t.getProperty("ed_size", 100));
     set_size = int(t.getProperty("set_size", 0));
     set_look(false, {int(t.getProperty("lcd_contrast", 50)), int(t.getProperty("lcd_hue", 0)), bool(t.getProperty("lcd_inv", false))});
@@ -1562,7 +1572,7 @@ int Processor::ed_free_id() const
     std::vector<int> used;                              // (0 the hard-disk image's, 1 INTERNAL's, 4 the CD-ROM's)
     {
         std::lock_guard<std::mutex> l(media_m_);
-        used = {kHdId, kInternalId, kCdId, media_.folder_id};
+        used = {kHdId, kInternalId, kCdId, media_.folder_id, scsi_own_.load()};   // (and the sampler's own, 6 unless SelfID was changed)
     }
     for (int k : {6, 5, 3, 2})                         // the highest free: the Import page takes the last mounted drive
         if (std::find(used.begin(), used.end(), k) == used.end()) return k;   // (the editor's own disk is replaced)
@@ -1619,9 +1629,30 @@ void Processor::set_look(bool fb, look::Look l)
     look_seq++;
 }
 
-void Processor::play_note(int key, bool on)
+void Processor::note_seen(int key, bool on)
 {
-    const char m[3] = {char(on ? 0x90 : 0x80), char(key & 0x7F), char(on ? 0x64 : 0)};
+    const uint32_t bit = 1u << (key & 31);
+    auto& w = notes_[size_t((key >> 5) & 3)];
+    if (on) w |= bit;
+    else w &= ~bit;
+}
+
+bool Processor::quiet() const
+{
+    for (const auto& w : notes_) if (w.load()) return false;
+    return now_ms() - loud_ms_.load() > 500;
+}
+
+void Processor::play_program(int n)
+{
+    const char m[2] = {char(0xC0), char(n & 0x7F)};
+    queue([s = std::string(m, 2)](Engine& e) { e.board->serial_input(s, 0); });
+}
+
+void Processor::play_note(int key, bool on, int velocity)
+{
+    note_seen(key & 0x7F, on);
+    const char m[3] = {char(on ? 0x90 : 0x80), char(key & 0x7F), char(on ? std::clamp(velocity, 1, 127) : 0)};
     queue([s = std::string(m, 3)](Engine& e) { e.board->serial_input(s, 0); });
 }
 

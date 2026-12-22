@@ -97,7 +97,9 @@ target_sources(ASeries PRIVATE
   source/Media.cpp
   source/MingwCompat.cpp
   source/EditorModel.cpp
-  source/EditorView.cpp)
+  source/EditorView.cpp
+  source/EditorViews.cpp
+  source/EditorWidgets.cpp)
 target_include_directories(ASeries PRIVATE source)
 target_compile_features(ASeries PRIVATE cxx_std_20)
 target_compile_definitions(ASeries PUBLIC
@@ -205,8 +207,13 @@ if(ASERIES_PLUGIN_TESTS)
   target_include_directories(aseries_panel_input_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
   target_link_libraries(aseries_panel_input_test PRIVATE ASeries)
 
+  add_executable(aseries_editor_view_test tests/editor_view_test.cpp)
+  target_compile_features(aseries_editor_view_test PRIVATE cxx_std_20)
+  target_include_directories(aseries_editor_view_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
+  target_link_libraries(aseries_editor_view_test PRIVATE ASeries)
+
   if(MINGW)
-    foreach(t aseries_plugin_audio_in_test aseries_panel_input_test)
+    foreach(t aseries_plugin_audio_in_test aseries_panel_input_test aseries_editor_view_test)
       target_compile_options(${t} PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
       target_link_options(${t} PRIVATE -static -static-libgcc -static-libstdc++)
       if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -226,4 +233,5 @@ if(ASERIES_PLUGIN_TESTS)
     add_test(NAME plugin_audio_in COMMAND aseries_plugin_audio_in_test $<TARGET_FILE:ASeries_VST3>)
   endif()
   add_test(NAME panel_input COMMAND aseries_panel_input_test)
+  add_test(NAME editor_view COMMAND aseries_editor_view_test)
 endif()

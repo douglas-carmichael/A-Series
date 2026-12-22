@@ -1,6 +1,6 @@
-// EditorView: the editor under the panel (the EDITOR rocker), drawn with JUCE as the page's editor (web/aseries_editor.js) draws it in
-// HTML: a program's samples and sample banks on a keyboard map (keys across, velocity up), every sample parameter, the program's own
-// settings and effects, samples and banks dragged from the library onto the map, and WAV / AIFF files dropped there.
+// EditorView: the editor's window (the EDITOR rocker).  A browser of the sampler's programs, samples and banks; the program's zones on a
+// keyboard map, as a list, or the selected one's waveform, with a keyboard to play; and below them every parameter of the selected zones
+// and of the program, with their curves.  EditorViews has the upper half, EditorWidgets the controls, EditorModel the sampler.
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -11,6 +11,7 @@
 namespace aseries {
 
 class Processor;
+class EditorModel;
 
 class EditorView : public juce::Component, public juce::DragAndDropContainer {
 public:
@@ -22,11 +23,21 @@ public:
     void set_size_pct(int pct);                        // the Size menu (% of the panel's scale), as RS7007's Piano Roll
     std::function<void(int)> on_size;
 
+    // for the tests (plugin/tests/editor_view_test.cpp)
+    EditorModel& model();
+    void show(const juce::String& upper, const juce::String& page);   // "Keymap", "Zones", "Waveform"; a page's name ("" keeps what is shown)
+    void select_zones(int first, int count);
+    void play(int key, bool on, int velocity);
+    void undo();
+    void redo();
+    juce::StringArray shown_params() const;            // the parameters on the page now
+    bool set_shown(const juce::String& label, int value);   // as if its control had been turned
+    static juce::StringArray pages();
+
     struct Impl;
 
 private:
     std::unique_ptr<Impl> m_;
-    std::unique_ptr<juce::Timer> pulse_;
 };
 
 }  // namespace aseries

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "EditorTheme.h"
 #include "PluginProcessor.h"
 
 #ifndef ASERIES_VERSION
@@ -460,7 +461,7 @@ EditorWindow::EditorWindow(const juce::String& title, juce::Component& content, 
 }
 
 namespace {
-constexpr int kEdMinW = 760, kEdMinH = 480;             // the editor's smallest window (its own units)
+constexpr int kEdMinW = 980, kEdMinH = 620;             // the editor's smallest window (its own units)
 }
 
 void Editor::editor_show(bool on)
@@ -474,7 +475,7 @@ void Editor::editor_show(bool on)
     }
     editor_rescale();
     if (!editor_win) {
-        editor_win = std::make_unique<EditorWindow>("A-Series Editor", *editor_holder, juce::Colour(0xFFF7F7F4));
+        editor_win = std::make_unique<EditorWindow>("A-Series Editor", *editor_holder, th::BG);
         editor_win->on_close = [this] { proc.editor_on = false; editor_show(false); panel.repaint(); };
         const float s = editor_holder->scale();
         editor_win->setResizeLimits(int(kEdMinW * s), int(kEdMinH * s), 16000, 12000);

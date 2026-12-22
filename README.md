@@ -46,8 +46,9 @@ NOTE: this editor has similar limitations to other A-Series sampler software edi
 
 Clicking the EDITOR button opens the editor in a pop-up window and it communicates with the emulated sampler over MIDI with the firmware's SysEx messages. Clicking **Read memory** lists the samples, sample banks and programs. 
 
-Pick a program to see its samples laid out on the keyboard, then drag zones to change their key and velocity ranges and edit every sample
-parameter and the program's settings and effects. 
+The browser at the left lists programs, samples and banks. The upper half shows the program's zones on a keyboard map, as a list, or the selected zone's waveform; the lower half has every parameter of the selected zones and of the program, with envelopes, filter and EQ you can drag. Select several zones (shift-click, or drag a rectangle) to edit them together. Everything but renaming, importing and the wave tools can be undone.
+
+On the waveform, drag the start, end and loop points; the Wave page also trims, loops, remixes and slices a sample to keys.
 
 Drop WAV or AIFF files onto the keyboard map to bring them in: the editor puts them on a small transfer disk, presses the sampler's own DISK > Import keys for you, and removes the disk again when it is done.
 

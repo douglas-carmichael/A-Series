@@ -1499,6 +1499,7 @@ void Board::detach_scsi(int id) { if (id >= 0 && id < 8) p_->spc.target[id].rese
 const std::vector<uint8_t> *Board::scsi_image(int id) const { return id >= 0 && id < 8 && p_->spc.target[id] ? p_->spc.target[id]->image() : nullptr; }
 void Board::scsi_clean(int id) { if (id >= 0 && id < 8 && p_->spc.target[id]) p_->spc.target[id]->clean(); }
 bool Board::scsi_dirty(int id) const { return id >= 0 && id < 8 && p_->spc.target[id] && p_->spc.target[id]->dirty(); }
+int Board::scsi_own_id() const { return p_->spc.own_id(); }
 void Board::eject_disk()
 {
     p_->fd_pending_on = false;

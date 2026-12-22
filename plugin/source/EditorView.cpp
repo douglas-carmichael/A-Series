@@ -2,1234 +2,1483 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <set>
 
 #include "EditorModel.h"
+#include "EditorTheme.h"
+#include "EditorTools.h"
+#include "EditorViews.h"
+#include "EditorWidgets.h"
 #include "PluginProcessor.h"
 
 namespace aseries {
 
+using edtools::Range;
+using Zone = EditorModel::Zone;
+
 namespace {
-// the page's editor colours and type (#a4kEd): paper, ink, rules, the three marks' colours, muted text
-const juce::Colour PAPER(0xFFF7F7F4), INK(0xFF141414), RULE(0xFFD9D9D3), RED(0xFFD52A1E), YELLOW(0xFFF2BF1D), BLUE(0xFF1E4FA3), MUTE(0xFF6B6B66);
-juce::Font body(float h, bool bold = false) { return juce::Font("Century Gothic", h, bold ? juce::Font::bold : juce::Font::plain); }
-juce::Font display(float h) { return juce::Font("Bahnschrift", h, juce::Font::plain); }   // (Staatliches on the page)
 
-const char* const GROUPS[] = {"Mapping", "Pitch", "Filter", "Amplitude", "LFO", "Wave", "Output", "Controls", "In this program"};
-const char* const PTABS[] = {"Program", "Effects", "Program LFO", "Program controls", "AD input", "MIDI"};
-bool is_ptab(const juce::String& t) { for (auto* p : PTABS) if (t == p) return true; return false; }
+const juce::String ELLIPSIS = juce::String::fromUTF8("…");
 
-constexpr int PAD_X = 6, PAD_T = 6, LIB_W = 260, GAP = 18,   // (the margins: a fifth of what they were in m48)
-              MAP_H = 240, KEYS_H = 56, COL_MIN = 230, MAX_W = 1600;
+struct Page { const char* title; const char* group; bool program; };   // group: the parameter tables' name for it
+const Page PAGES[] = {{"Mapping", "Mapping", false}, {"Pitch", "Pitch", false}, {"Filter", "Filter", false}, {"Amp", "Amplitude", false}, {"LFO", "LFO", false},
+    {"Wave", "Wave", false}, {"Output", "Output", false}, {"Modulation", "Controls", false}, {"Offsets", "In this program", false},
+    {"Settings", "Program", true}, {"Effects", "Effects", true}, {"Program LFO", "Program LFO", true}, {"Controllers", "Program controls", true},
+    {"Audio in", "AD input", true}, {"MIDI", "MIDI", true}};
 
-struct LnF : juce::LookAndFeel_V4 {
-    LnF()
-    {
-        setColour(juce::ComboBox::backgroundColourId, juce::Colours::white);
-        setColour(juce::ComboBox::outlineColourId, INK);
-        setColour(juce::ComboBox::textColourId, INK);
-        setColour(juce::ComboBox::arrowColourId, INK);
-        setColour(juce::PopupMenu::backgroundColourId, juce::Colours::white);
-        setColour(juce::PopupMenu::textColourId, INK);
-        setColour(juce::PopupMenu::highlightedBackgroundColourId, YELLOW);
-        setColour(juce::PopupMenu::highlightedTextColourId, INK);
-        setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
-        setColour(juce::TextEditor::textColourId, INK);
-        setColour(juce::TextEditor::outlineColourId, INK);
-        setColour(juce::TextEditor::focusedOutlineColourId, BLUE);
-        setColour(juce::ToggleButton::textColourId, INK);
-        setColour(juce::ToggleButton::tickColourId, juce::Colours::white);
-        setColour(juce::ScrollBar::thumbColourId, INK.withAlpha(0.35f));
-        setColour(juce::TextButton::textColourOffId, INK);
-        setColour(juce::Label::textColourId, INK);
-    }
-    juce::Font getComboBoxFont(juce::ComboBox&) override { return body(14); }
-    juce::Font getPopupMenuFont() override { return body(14); }
-    juce::Font getTextButtonFont(juce::TextButton&, int) override { return body(14, true); }
-    void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box) override
-    {
-        g.setColour(juce::Colours::white);
-        g.fillRect(0, 0, w, h);
-        g.setColour(box.hasKeyboardFocus(true) ? BLUE : INK);
-        g.drawRect(0, 0, w, h, 2);
-        juce::Path a;
-        const float ax = float(w) - 14, ay = float(h) * 0.5f;
-        a.addTriangle(ax - 4, ay - 2, ax + 4, ay - 2, ax, ay + 3);
-        g.setColour(INK);
-        g.fillPath(a);
-    }
-    void positionComboBoxText(juce::ComboBox& box, juce::Label& l) override
-    {
-        l.setBounds(6, 1, box.getWidth() - 26, box.getHeight() - 2);
-        l.setFont(getComboBoxFont(box));
-    }
-    void drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
-    {
-        const bool primary = b.getProperties()["primary"];
-        const auto r = b.getLocalBounds();
-        g.setColour(over || down ? YELLOW : primary ? INK : PAPER);
-        g.fillRect(r);
-        g.setColour(INK);
-        g.drawRect(r, 2);
-    }
-    void drawButtonText(juce::Graphics& g, juce::TextButton& b, bool over, bool down) override
-    {
-        const bool primary = b.getProperties()["primary"];
-        g.setColour(primary && !(over || down) ? PAPER : INK);
-        g.setFont(body(14, true));
-        g.drawText(b.getButtonText(), b.getLocalBounds(), juce::Justification::centred);
-    }
-    void drawLinearSlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float, float, juce::Slider::SliderStyle, juce::Slider& s) override
-    {
-        const float cy = float(y) + float(h) * 0.5f;
-        g.setColour(RULE);
-        g.fillRoundedRectangle(float(x), cy - 2, float(w), 4, 2);
-        g.setColour(s.isEnabled() ? BLUE : MUTE);
-        g.fillRoundedRectangle(float(x), cy - 2, pos - float(x), 4, 2);
-        g.fillEllipse(pos - 7, cy - 7, 14, 14);
-        if (s.hasKeyboardFocus(false)) { g.setColour(BLUE); g.drawEllipse(pos - 10, cy - 10, 20, 20, 2); }
-    }
-    void drawTickBox(juce::Graphics& g, juce::Component&, float x, float y, float w, float h, bool ticked, bool, bool, bool) override
-    {
-        const juce::Rectangle<float> r(x, y, w, h);
-        g.setColour(ticked ? RED : juce::Colours::white);
-        g.fillRoundedRectangle(r, 2);
-        g.setColour(ticked ? RED : INK.withAlpha(0.6f));
-        g.drawRoundedRectangle(r, 2, 1.5f);
-        if (ticked) {
-            juce::Path p;
-            p.startNewSubPath(x + w * 0.22f, y + h * 0.52f);
-            p.lineTo(x + w * 0.42f, y + h * 0.72f);
-            p.lineTo(x + w * 0.78f, y + h * 0.3f);
-            g.setColour(juce::Colours::white);
-            g.strokePath(p, juce::PathStrokeType(2));
-        }
-    }
-};
-
-juce::String desc_value(const ed::Show& sh, bool note, int v)
+juce::Colour page_colour(const juce::String& group)
 {
-    if (note) return ed::note_name(v);
-    if (sh.text) return sh.text(v);
-    return juce::String(v);
+    if (group == "Pitch") return th::PITCH;
+    if (group == "Filter") return th::FILTER;
+    if (group == "Amplitude") return th::AMP;
+    if (group == "LFO") return th::LFO;
+    for (const auto& p : PAGES) if (p.program && group == p.group) return th::PROGRAM;
+    return th::SAMPLE;
 }
 
-// ---------------------------------------------------------------------------------------------------- one parameter (a .row)
-class ParamRow : public juce::Component, private juce::Timer {
+// ---- lines of a module that are not one parameter ----
+class Line : public Control {
 public:
-    std::function<void(int)> on_set;
-
-    ParamRow(const juce::String& label, std::optional<int> value, int min, int max, bool note, ed::Show show, bool bank)
-        : label_(label), value_(value), min_(min), max_(max), note_(note), show_(std::move(show)), bank_(bank)
-    {
-        if (show_.labels) {                             // a choice between names
-            kind_ = Choice;
-            if (!value || *value < min || *value > max) combo_.addItem(value ? juce::String(*value) : juce::String("?"), 1000000);
-            for (int v = min; v <= max; v++)
-                combo_.addItem(v - 0 < show_.nlabels && v >= 0 ? juce::String(juce::CharPointer_UTF8(show_.labels[v])) : juce::String(v), v - min + 1);
-            combo_.setSelectedId(value && *value >= min && *value <= max ? *value - min + 1 : 1000000, juce::dontSendNotification);
-            combo_.onChange = [this] { const int id = combo_.getSelectedId(); if (id > 0 && id < 1000000 && on_set) on_set(id - 1 + min_); };
-            addAndMakeVisible(combo_);
-        } else if (min == 0 && max == 1) {              // a switch
-            kind_ = Switch;
-            toggle_.setToggleState(value && *value, juce::dontSendNotification);
-            toggle_.onClick = [this] { if (on_set) on_set(toggle_.getToggleState() ? 1 : 0); };
-            addAndMakeVisible(toggle_);
-        } else if (max - min > 100000) {                // a number to type
-            kind_ = Number;
-            number_.setColour(juce::TextEditor::textColourId, INK);     // before the text: text keeps the colour it was put in with
-            number_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
-            number_.setFont(body(14));
-            number_.setInputRestrictions(10, "-0123456789");
-            number_.setText(value ? juce::String(*value) : juce::String(), false);
-            auto commit = [this] {
-                const int v = juce::jlimit(min_, max_, number_.getText().getIntValue());
-                number_.setText(juce::String(v), false);
-                if (on_set && (!value_ || v != *value_)) { value_ = v; on_set(v); }
-            };
-            number_.onReturnKey = commit;
-            number_.onFocusLost = commit;
-            addAndMakeVisible(number_);
-        } else {
-            kind_ = Slide;
-            slider_.setSliderStyle(juce::Slider::LinearHorizontal);
-            slider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-            slider_.setRange(min, max, 1);
-            slider_.setValue(value ? *value : min, juce::dontSendNotification);
-            slider_.setScrollWheelEnabled(false);       // (the editor scrolls)
-            slider_.onValueChange = [this] {
-                shown_ = int(slider_.getValue());
-                repaint();
-                if (!slider_.isMouseButtonDown()) startTimer(350);   // keys: when they stop
-            };
-            slider_.onDragEnd = [this] { stopTimer(); commit_slider(); };
-            addAndMakeVisible(slider_);
-        }
-        shown_ = value;
-    }
-    int preferred_height() const { return kind_ == Switch ? 36 : kind_ == Choice ? 62 : 58; }
-    void resized() override
-    {
-        const int w = getWidth();
-        if (kind_ == Choice) combo_.setBounds(0, 26, w, 28);
-        else if (kind_ == Switch) toggle_.setBounds(w - 24, (getHeight() - 22) / 2, 24, 22);
-        else if (kind_ == Number) number_.setBounds(0, 26, w, 26);
-        else slider_.setBounds(-4, 28, w + 8, 22);
-    }
-    void paint(juce::Graphics& g) override
-    {
-        const int w = getWidth();
-        g.setColour(RULE);
-        g.fillRect(0, getHeight() - 1, w, 1);
-        g.setFont(body(13));
-        g.setColour(INK);
-        const int ly = kind_ == Switch ? (getHeight() - 20) / 2 : 4;
-        const int lw = kind_ == Slide ? w - 74 : w - 30;
-        g.drawText(label_, 0, ly, lw, 20, juce::Justification::centredLeft, true);
-        if (bank_) {
-            const int tw = (body(13)).getStringWidth(label_);
-            g.setColour(YELLOW.darker(0.15f));
-            g.drawText("(bank)", std::min(tw + 4, lw), ly, 60, 20, juce::Justification::centredLeft, false);
-        }
-        if (kind_ == Slide) {
-            g.setColour(INK);
-            g.setFont(body(14));
-            g.drawText(shown_ ? desc_value(show_, note_, *shown_) : juce::String("?"), w - 74, ly, 74, 20, juce::Justification::centredRight, false);
-        }
-    }
-
-private:
-    enum Kind { Slide, Choice, Switch, Number } kind_ = Slide;
-    void timerCallback() override { stopTimer(); commit_slider(); }
-    void commit_slider()
-    {
-        const int v = int(slider_.getValue());
-        if (on_set && (!value_ || v != *value_)) { value_ = v; on_set(v); }
-    }
-    juce::String label_;
-    std::optional<int> value_, shown_;
-    int min_, max_;
-    bool note_;
-    ed::Show show_;
-    bool bank_;
-    juce::Slider slider_;
-    juce::ComboBox combo_;
-    juce::ToggleButton toggle_;
-    juce::TextEditor number_;
+    Line() : Control(nullptr) {}
+    int want_w() const override { return 10000; }
+    int want_h() const override { return 28; }
 };
 
-// a full-width line of the Wave tab: a choice and a button which runs a tool on the selected sample (auto trim / loop, loop remix)
-class ToolRow : public juce::Component {
-public:
-    std::function<void(int, int)> on_run;             // (choice, second choice)
-    ToolRow(const juce::String& label, const juce::StringArray& choices, int& keep, const juce::StringArray& choices2, int& keep2, const juce::String& button)
-        : label_(label), keep_(keep), keep2_(keep2)
-    {
-        for (int i = 0; i < choices.size(); i++) box_.addItem(choices[i], i + 1);
-        box_.setSelectedId(keep + 1, juce::dontSendNotification);
-        box_.onChange = [this] { keep_ = box_.getSelectedId() - 1; };
-        addAndMakeVisible(box_);
-        if (!choices2.isEmpty()) {
-            for (int i = 0; i < choices2.size(); i++) box2_.addItem(choices2[i], i + 1);
-            box2_.setSelectedId(keep2 + 1, juce::dontSendNotification);
-            box2_.onChange = [this] { keep2_ = box2_.getSelectedId() - 1; };
-            addAndMakeVisible(box2_);
-        }
-        run_.setButtonText(button);
-        run_.onClick = [this] { if (on_run) on_run(keep_, keep2_); };
-        addAndMakeVisible(run_);
-        getProperties().set("full", true);
-        getProperties().set("h", 62);
-    }
-    void resized() override
-    {
-        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
-        run_.setBounds(r.removeFromRight(220));
-        r.removeFromRight(12);
-        if (box2_.getNumItems() > 0) { box2_.setBounds(r.removeFromRight(130)); r.removeFromRight(8); }
-        box_.setBounds(r);
-    }
-    void paint(juce::Graphics& g) override
-    {
-        g.setColour(RULE);
-        g.fillRect(0, getHeight() - 1, getWidth(), 1);
-        g.setFont(body(13));
-        g.setColour(INK);
-        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
-    }
-
-private:
-    juce::String label_;
-    int& keep_;
-    int& keep2_;
-    juce::ComboBox box_, box2_;
-    juce::TextButton run_;
-};
-
-// a full-width line in the grid: a name to type and a button that renames (the sample's or the program's)
-class NameRow : public juce::Component {
+class NameLine : public Line {                         // a name to type, and Rename
 public:
     std::function<void(const juce::String&)> on_run;
-    NameRow(const juce::String& label, const juce::String& name, int max_len, const juce::String& button) : label_(label)
+    NameLine(const juce::String& name, int max_len)
     {
         // what the sampler's Rename dialog can show: printable ASCII but the backslash
         name_.setInputRestrictions(max_len, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~");
-        name_.setFont(body(15));
-        name_.setColour(juce::TextEditor::textColourId, INK);
-        name_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
+        name_.setFont(th::ui(14));
+        name_.setIndents(6, 5);
         name_.setText(name, false);
+        name_.setTitle("Name");
         name_.onReturnKey = [this] { run_.triggerClick(); };
-        addAndMakeVisible(name_);
-        run_.setButtonText(button);
         run_.onClick = [this] { if (on_run) on_run(name_.getText()); };
+        addAndMakeVisible(name_);
         addAndMakeVisible(run_);
-        getProperties().set("full", true);
-        getProperties().set("h", 62);
     }
+    void refresh() override {}
     void resized() override
     {
-        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
-        run_.setBounds(r.removeFromRight(220));
-        r.removeFromRight(12);
-        name_.setBounds(r.removeFromLeft(std::min(r.getWidth(), 320)));
-    }
-    void paint(juce::Graphics& g) override
-    {
-        g.setColour(RULE);
-        g.fillRect(0, getHeight() - 1, getWidth(), 1);
-        g.setFont(body(13));
-        g.setColour(INK);
-        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+        auto r = getLocalBounds();
+        run_.setBounds(r.removeFromRight(80));
+        r.removeFromRight(8);
+        name_.setBounds(r);
     }
 
 private:
-    juce::String label_;
     juce::TextEditor name_;
+    juce::TextButton run_{"Rename"};
+};
+
+class ToolLine : public Line {                         // one or two choices and a button that runs something on the sample
+public:
+    std::function<void(int, int)> on_run;
+    ToolLine(const juce::StringArray& a, int& ka, const juce::StringArray& b, int& kb, const juce::String& button)
+    {
+        auto fill = [this](juce::ComboBox& box, const juce::StringArray& items, int& keep) {
+            for (int i = 0; i < items.size(); i++) box.addItem(items[i], i + 1);
+            box.setSelectedId(keep + 1, juce::dontSendNotification);
+            box.onChange = [&box, &keep] { keep = box.getSelectedId() - 1; };
+            addAndMakeVisible(box);
+        };
+        fill(a_, a, ka);
+        if (!b.isEmpty()) fill(b_, b, kb);
+        run_.setButtonText(button);
+        run_.onClick = [this, &ka, &kb] { if (on_run) on_run(ka, kb); };
+        addAndMakeVisible(run_);
+    }
+    int want_h() const override { return b_.getNumItems() ? 60 : 28; }
+    void refresh() override {}
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto top = r.removeFromTop(28);
+        if (b_.getNumItems()) { a_.setBounds(top); r.removeFromTop(4); run_.setBounds(r.removeFromRight(110)); r.removeFromRight(8); b_.setBounds(r); }
+        else { run_.setBounds(top.removeFromRight(110)); top.removeFromRight(8); a_.setBounds(top); }
+    }
+
+private:
+    juce::ComboBox a_, b_;
     juce::TextButton run_;
 };
 
-// a full-width line in the grid: a note, an "empty" message, an effect's head
-class TextRow : public juce::Component {
+class ButtonLine : public Line {                       // buttons, as many to a line as fit
 public:
-    TextRow(juce::String t, bool empty) : t_(std::move(t)), empty_(empty) {}
-    void paint(juce::Graphics& g) override
+    void add(const juce::String& t, std::function<void()> fn, bool enabled = true)
     {
-        g.setColour(MUTE);
-        g.setFont(body(empty_ ? 14 : 13));
-        g.drawFittedText(t_, getLocalBounds(), empty_ ? juce::Justification::centred : juce::Justification::centredLeft, 2);
+        auto b = std::make_unique<juce::TextButton>(t);
+        b->onClick = std::move(fn);
+        b->setEnabled(enabled);
+        addAndMakeVisible(*b);
+        b_.push_back(std::move(b));
     }
-    juce::String t_;
-    bool empty_;
+    int want_h() const override { return 32 * int((b_.size() + 1) / 2) - 4; }
+    void refresh() override {}
+    void resized() override
+    {
+        const int w = (getWidth() - 8) / 2;
+        for (size_t i = 0; i < b_.size(); i++) b_[i]->setBounds(int(i % 2) * (w + 8), int(i / 2) * 32, w, 28);
+    }
+
+private:
+    std::vector<std::unique_ptr<juce::TextButton>> b_;
 };
 
-class FxHead : public juce::Component {
+class TextLine : public Line {
 public:
-    FxHead(int e, int type, bool on) : e_(e), on_(on)
-    {
-        const auto& order = ed::fx_order();
-        for (size_t i = 0; i < order.size(); i++)
-            box.addItem(juce::String(int(i)).paddedLeft('0', 3) + "  " + ed::fx_type(order[i]).name, order[i] + 1);
-        box.setSelectedId(type + 1, juce::dontSendNotification);
-        box.setTitle("Effect " + juce::String(e + 1) + " type");
-        addAndMakeVisible(box);
-    }
-    void resized() override { box.setBounds(140, 6, std::min(320, getWidth() - 140), 30); }
+    TextLine(juce::String t, int h) : t_(std::move(t)), h_(h) {}
+    int want_h() const override { return h_; }
     void paint(juce::Graphics& g) override
     {
-        g.setColour(on_ ? RED : MUTE);
-        g.fillEllipse(0, 15, 12, 12);
-        g.setColour(on_ ? INK : MUTE);
-        g.setFont(display(24));
-        g.drawText("EFFECT " + juce::String(e_ + 1), 20, 0, 118, 42, juce::Justification::centredLeft);
+        g.setColour(th::DIM);
+        g.setFont(th::ui(12.5f));
+        g.drawFittedText(t_, getLocalBounds(), juce::Justification::topLeft, 4, 1.0f);
     }
-    void set_on(bool on) { on_ = on; repaint(); }
-    juce::ComboBox box;
-    int e_;
-    bool on_;
+
+private:
+    juce::String t_;
+    int h_;
 };
+
+class MatrixLine : public Line {                       // a controller, what it moves, how, how far
+public:
+    MatrixLine(int n, P dev, P func, P type, P range, juce::Colour c) : n_(n), dev_(std::move(dev), false), func_(std::move(func), false), type_(std::move(type), false), range_(std::move(range), c)
+    {
+        for (Control* x : all()) addAndMakeVisible(x);
+    }
+    int want_h() const override { return n_ == 0 ? 48 : 30; }   // (the first has the headings)
+    void refresh() override { for (Control* x : all()) x->refresh(); }
+    std::vector<Control*> all() { return {&dev_, &func_, &type_, &range_}; }
+    void resized() override
+    {
+        const auto c = columns();
+        dev_.setBounds(c[0]); func_.setBounds(c[1]); type_.setBounds(c[2]); range_.setBounds(c[3]);
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(th::DIM);
+        g.setFont(th::ui(12));
+        const auto c = columns();
+        g.drawText(juce::String(n_ + 1), 0, c[0].getY(), 18, 26, juce::Justification::centredLeft);
+        if (n_) return;
+        static const char* const t[] = {"Controller", "Moves", "Response", "Amount"};
+        for (int i = 0; i < 4; i++) g.drawText(t[i], c[size_t(i)].withY(0).withHeight(16), juce::Justification::centredLeft);
+    }
+
+private:
+    std::array<juce::Rectangle<int>, 4> columns() const
+    {
+        auto r = getLocalBounds().withTrimmedLeft(20).withTop(getHeight() - 28).withHeight(26);
+        const int w = (r.getWidth() - 30) / 4;
+        std::array<juce::Rectangle<int>, 4> c;
+        for (auto& x : c) { x = r.removeFromLeft(w); r.removeFromLeft(10); }
+        return c;
+    }
+    int n_;
+    Choice dev_, func_, type_;
+    Bar range_;
+};
+
+class FxType : public Line {                           // the effect types in the sampler's own order
+public:
+    FxType(std::function<int()> get, std::function<void(int)> set) : get_(std::move(get))
+    {
+        const auto& order = ed::fx_order();
+        for (size_t i = 0; i < order.size(); i++) box_.addItem(juce::String(int(i)).paddedLeft('0', 3) + "  " + ed::fx_type(order[i]).name, order[i] + 1);
+        box_.setTitle("Effect type");
+        box_.onChange = [this, set = std::move(set)] { if (box_.getSelectedId() > 0 && box_.getSelectedId() - 1 != get_()) set(box_.getSelectedId() - 1); };
+        addAndMakeVisible(box_);
+        refresh();
+    }
+    void refresh() override { box_.setSelectedId(get_() + 1, juce::dontSendNotification); }
+    void resized() override { box_.setBounds(getLocalBounds()); }
+
+private:
+    std::function<int()> get_;
+    juce::ComboBox box_;
+};
+
+std::unique_ptr<Control> make_control(const P& p, juce::Colour c)
+{
+    if (p->show.labels) return std::make_unique<Choice>(p);
+    if (p->min == 0 && p->max == 1) return std::make_unique<Switch>(p, c);
+    if (p->max - p->min > 4000) return std::make_unique<Number>(p);
+    return std::make_unique<Knob>(p, c);
+}
 
 }  // namespace
 
 // ==================================================================================================== the view
-struct EditorView::Impl {
+struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseListener {
     EditorView& view;
-    Processor& proc;
-    EditorModel model;
-    LnF lnf;
-    juce::String tab = "Mapping";
-    juce::String status_text = "Read the sampler's memory to start.";
+    th::LnF lnf;
+    juce::String upper = "Keymap", page = "Mapping", status_text = "Read memory loads what is in the sampler.", hint_text;
     bool busy = false;
     int pulse = 0;
+    edtools::History history;
+    std::vector<std::pair<edtools::History::Fn, edtools::History::Fn>>* group = nullptr;   // the steps of a change made of several
 
-    // ---- the library: samples and banks ----
-    struct LibList : public juce::Component {
+    // ---- the browser ----
+    struct Browser : juce::Component, juce::ListBoxModel {
+        struct Item { juce::String name, note; int type; bool dim; };   // type: 20 program, 16 sample, 17 bank
         Impl& m;
-        int type;
-        std::vector<std::pair<juce::String, juce::String>> items;   // name, note
-        std::set<juce::String> member;                               // (samples) the ones that belong to a bank: the bank goes into a program, not they
-        int hover = -1, press = -1, anchor = -1;
-        std::set<int> sel;                                           // the selected rows (click; ctrl / cmd-click adds; shift-click a range)
-        bool dragging = false;
-        LibList(Impl& im, int t) : m(im), type(t) {}
-        static constexpr int RH = 30;
+        int kind = 20;
+        std::vector<Item> all, items;
+        std::string shown;
+        juce::TextButton tabs[3] = {juce::TextButton("Programs"), juce::TextButton("Samples"), juce::TextButton("Banks")}, import{"Import files" + ELLIPSIS};
+        juce::TextEditor search;
+        juce::ListBox list;
+        std::unique_ptr<juce::FileChooser> chooser;
+        explicit Browser(Impl& im) : m(im)
+        {
+            static const int kinds[3] = {20, 16, 17};
+            for (int i = 0; i < 3; i++) {
+                tabs[i].getProperties().set("tab", true);
+                tabs[i].onClick = [this, i] { set_kind(kinds[i]); };
+                addAndMakeVisible(tabs[i]);
+            }
+            tabs[0].getProperties().set("on", true);
+            search.setTextToShowWhenEmpty("Search", th::FAINT);
+            search.setFont(th::ui(13));
+            search.setIndents(6, 5);
+            search.setTitle("Search the list");
+            search.onTextChange = [this] { filter(); };
+            addAndMakeVisible(search);
+            list.setModel(this);
+            list.setRowHeight(26);
+            list.setMultipleSelectionEnabled(true);
+            list.setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+            list.setTitle("Programs");
+            addAndMakeVisible(list);
+            import.onClick = [this] {
+                chooser = std::make_unique<juce::FileChooser>("Import WAV or AIFF files", juce::File(), "*.wav;*.aif;*.aiff;*.aifc");
+                chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectMultipleItems,
+                                     [this](const juce::FileChooser& c) {
+                                         juce::StringArray f;
+                                         for (const auto& x : c.getResults()) f.add(x.getFullPathName());
+                                         if (!f.isEmpty()) m.import(f, 60);
+                                     });
+            };
+            addAndMakeVisible(import);
+        }
+        void set_kind(int k)
+        {
+            kind = k;
+            static const int kinds[3] = {20, 16, 17};
+            for (int i = 0; i < 3; i++) { tabs[i].getProperties().set("on", kinds[i] == k); tabs[i].repaint(); if (kinds[i] == k) list.setTitle(tabs[i].getButtonText()); }
+            list.deselectAllRows();
+            refresh();
+        }
+        void refresh()                                 // (the model's lock is held)
+        {
+            std::vector<Item> now;
+            if (kind == 20) {
+                for (const auto& [n, p] : m.model.programs) {
+                    const bool none = p.empty || p.entries.empty();
+                    now.push_back({juce::String(n) + "  " + (p.name.empty() ? p.unread ? ELLIPSIS : juce::String(none ? "empty" : "") : juce::String(p.name)), none ? juce::String() : juce::String(int(p.entries.size())), 20, none});
+                }
+            } else {
+                std::set<std::string> names;
+                for (const auto& o : m.model.objects) if (o.type == kind) names.insert(o.name);
+                for (const auto& n : names) {
+                    juce::String note;
+                    if (kind == 16) note = m.model.bank_of_sample(n);
+                    else { int c = 0; for (const auto& b : m.model.bank_of) c += b.second == n; note = juce::String(c); }
+                    now.push_back({n, note, kind, false});
+                }
+            }
+            all = std::move(now);
+            filter();
+            if (kind == 20 && shown != m.model.prog) { // (the program shown, in sight when it changes)
+                shown = m.model.prog;
+                for (int i = 0; i < int(items.size()); i++) if (items[size_t(i)].name.startsWith(juce::String(shown))) list.scrollToEnsureRowIsOnscreen(i);
+            }
+        }
+        void filter()
+        {
+            std::set<juce::String> kept;
+            for (int i = 0; i < list.getNumSelectedRows(); i++) if (const int r = list.getSelectedRow(i); r >= 0 && r < int(items.size())) kept.insert(items[size_t(r)].name);
+            items.clear();
+            for (const auto& i : all) if (search.isEmpty() || i.name.containsIgnoreCase(search.getText())) items.push_back(i);
+            list.updateContent();
+            juce::SparseSet<int> s;
+            for (int i = 0; i < int(items.size()); i++) if (kept.count(items[size_t(i)].name)) s.addRange({i, i + 1});
+            list.setSelectedRows(s, juce::dontSendNotification);
+            list.repaint();
+        }
+        int getNumRows() override { return int(items.size()); }
+        void paintListBoxItem(int row, juce::Graphics& g, int w, int h, bool selected) override
+        {
+            if (row < 0 || row >= int(items.size())) return;
+            const auto& it = items[size_t(row)];
+            const bool cur = it.type == 20 && it.name.startsWith(juce::String(m.model.prog)) && !m.model.prog.empty();
+            const juce::Colour c = it.type == 20 ? th::PROGRAM : it.type == 17 ? th::BANK : th::SAMPLE;
+            if (selected || cur) { g.setColour(c.withAlpha(cur ? 0.26f : 0.18f)); g.fillRoundedRectangle(4, 1, float(w) - 8, float(h) - 2, 4); }
+            g.setColour(it.dim ? th::FAINT : th::TEXT);
+            g.setFont(th::ui(13, cur));
+            const int nw = it.note.isEmpty() ? 0 : std::min(90, th::ui(11.5f).getStringWidth(it.note) + 8);
+            g.drawText(it.name, 12, 0, w - 24 - nw, h, juce::Justification::centredLeft, true);
+            g.setColour(it.type == 16 ? th::BANK : th::DIM);
+            g.setFont(th::ui(11.5f));
+            g.drawText(it.note, w - 12 - nw, 0, nw, h, juce::Justification::centredRight, true);
+        }
+        void open(int row)
+        {
+            if (row >= 0 && row < int(items.size()) && items[size_t(row)].type == 20) m.open_program(items[size_t(row)].name.substring(0, 3).toStdString());
+        }
+        void add_selected()
+        {
+            juce::StringArray n;
+            for (int i = 0; i < list.getNumSelectedRows(); i++) n.add(items[size_t(list.getSelectedRow(i))].name);
+            if (kind != 20 && !n.isEmpty()) m.add_objects(kind, n);
+        }
+        void listBoxItemClicked(int row, const juce::MouseEvent& e) override
+        {
+            if (!e.mods.isPopupMenu()) { if (e.mods.isShiftDown() || e.mods.isCommandDown()) return; open(row); if (kind != 20) m.show_in_program(items[size_t(row)].name.toStdString()); return; }
+            if (kind == 20) return;
+            juce::PopupMenu menu;
+            menu.addItem(1, "Add to program " + juce::String(m.model.prog), !m.model.prog.empty());
+            menu.showMenuAsync(juce::PopupMenu::Options(), [self = juce::Component::SafePointer<Browser>(this)](int r) { if (self && r == 1) self->add_selected(); });
+        }
+        void listBoxItemDoubleClicked(int, const juce::MouseEvent&) override { add_selected(); }
+        void returnKeyPressed(int row) override { if (kind == 20) open(row); else add_selected(); }
+        juce::var getDragSourceDescription(const juce::SparseSet<int>& rows) override
+        {
+            if (kind == 20) return {};
+            juce::StringArray n;
+            for (int i = 0; i < rows.size(); i++) if (rows[i] < int(items.size())) n.add(items[size_t(rows[i])].name);
+            return "a5k:" + juce::String(kind) + ":" + n.joinIntoString("\n");
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds();
+            auto t = r.removeFromTop(36).reduced(4, 0);
+            const int w = t.getWidth() / 3;
+            for (auto& b : tabs) b.setBounds(t.removeFromLeft(w));
+            search.setBounds(r.removeFromTop(38).reduced(8, 6));
+            import.setBounds(r.removeFromBottom(42).reduced(8, 7));
+            list.setBounds(r);
+        }
         void paint(juce::Graphics& g) override
         {
-            g.setColour(INK);
-            g.fillRect(0, 0, getWidth(), 2);
-            if (items.empty()) {
-                g.setColour(MUTE);
-                g.setFont(body(14));
-                g.drawText("None in memory", 0, 2, getWidth(), 48, juce::Justification::centred);
-                return;
-            }
-            for (int i = 0; i < int(items.size()); i++) {
-                const juce::Rectangle<int> r(0, 2 + i * RH, getWidth(), RH);
-                if (sel.count(i)) { g.setColour(juce::Colour(0xFFF3E3A6)); g.fillRect(r); }
-                else if (i == hover) { g.setColour(juce::Colours::white); g.fillRect(r); }
-                g.setColour(RULE);
-                g.fillRect(r.getX(), r.getBottom() - 1, r.getWidth(), 1);
-                g.setColour(member.count(items[size_t(i)].first) ? MUTE : INK);
-                g.setFont(body(14));
-                g.drawText(items[size_t(i)].first, r.reduced(8, 0), juce::Justification::centredLeft, true);
-                g.setColour(MUTE);
-                g.setFont(body(12));
-                g.drawText(items[size_t(i)].second, r.reduced(8, 0), juce::Justification::centredRight, true);
-            }
+            g.fillAll(th::BAR);
+            if (!items.empty()) return;
+            g.setColour(th::DIM);
+            g.setFont(th::ui(13));
+            g.drawFittedText(all.empty() ? "Nothing read yet" : "No match", list.getBounds().reduced(12).withHeight(60), juce::Justification::centred, 2);
         }
-        int row(juce::Point<int> p) const { const int i = (p.y - 2) / RH; return p.y >= 2 && i < int(items.size()) ? i : -1; }
-        void mouseMove(const juce::MouseEvent& e) override { const int h = row(e.getPosition()); if (h != hover) { hover = h; repaint(); } }
-        void mouseExit(const juce::MouseEvent&) override { hover = -1; repaint(); }
-        void mouseDown(const juce::MouseEvent& e) override
+    };
+
+    struct Split : juce::Component {                   // the edge between the map and the parameters
+        Impl& m;
+        explicit Split(Impl& im) : m(im) { setMouseCursor(juce::MouseCursor::UpDownResizeCursor); setRepaintsOnMouseActivity(true); setTitle("Drag to resize"); }
+        void paint(juce::Graphics& g) override
         {
-            press = row(e.getPosition());
-            dragging = false;
-            if (press < 0) return;
-            if (e.mods.isShiftDown() && anchor >= 0) {                        // a range from the last one clicked
-                if (!e.mods.isCommandDown()) sel.clear();
-                for (int i = std::min(anchor, press); i <= std::max(anchor, press); i++) sel.insert(i);
-            } else if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {       // one more, or one less
-                if (!sel.erase(press)) sel.insert(press);
-                anchor = press;
-            } else if (!sel.count(press)) { sel = {press}; anchor = press; }  // (a click on a selected one keeps the selection: it may be dragged)
-            repaint();
-        }
-        // what is dragged: the selected rows only (not the whole list, which is what a drag shows of its source otherwise)
-        juce::Image drag_image(const std::vector<int>& rows) const
-        {
-            const int n = int(rows.size()), shown = std::min(n, 6), w = getWidth();
-            juce::Image img(juce::Image::ARGB, w * 2, (shown + (n > shown ? 1 : 0)) * RH * 2, true, juce::SoftwareImageType());
-            juce::Graphics g(img);
-            g.addTransform(juce::AffineTransform::scale(2.0f));
-            for (int k = 0; k < shown + (n > shown ? 1 : 0); k++) {
-                const juce::Rectangle<int> r(0, k * RH, w, RH);
-                g.setColour(juce::Colours::white.withAlpha(0.92f));
-                g.fillRect(r);
-                g.setColour(RULE);
-                g.drawRect(r);
-                g.setColour(INK);
-                g.setFont(body(14));
-                g.drawText(k < shown ? items[size_t(rows[size_t(k)])].first : "+ " + juce::String(n - shown) + " more", r.reduced(8, 0), juce::Justification::centredLeft, true);
-            }
-            return img;
+            g.setColour(isMouseOverOrDragging() ? th::DIM : th::LINE);
+            g.fillRoundedRectangle(float(getWidth()) / 2 - 22, float(getHeight()) / 2 - 1.5f, 44, 3, 1.5f);
         }
         void mouseDrag(const juce::MouseEvent& e) override
         {
-            if (press < 0 || dragging || e.getDistanceFromDragStart() < 5) return;
-            dragging = true;
-            std::vector<int> rows(sel.begin(), sel.end());
-            if (rows.empty()) rows = {press};
-            juce::String names;
-            for (int i : rows) names += (names.isEmpty() ? "" : "\n") + items[size_t(i)].first;
-            if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor(this)) {
-                const juce::Point<int> off(-e.getMouseDownPosition().x, -(e.getMouseDownPosition().y - 2 - press * RH));   // (the row that was pressed is under the pointer)
-                const int k = int(std::find(rows.begin(), rows.end(), press) - rows.begin());
-                const juce::Point<int> off2(off.x, off.y - std::min(k, 5) * RH);
-                c->startDragging("a5k:" + juce::String(type) + ":" + names, this, juce::ScaledImage(drag_image(rows), 2.0), false, &off2);
-            }
-        }
-        void mouseUp(const juce::MouseEvent& e) override
-        {
-            if (!dragging && press >= 0) {
-                if (!e.mods.isShiftDown() && !e.mods.isCommandDown() && !e.mods.isCtrlDown()) {
-                    sel = {press};                                                   // (a plain click: just this one, and it plays)
-                    anchor = press;
-                    repaint();
-                    m.audition(items[size_t(press)].first.toStdString());
-                }
-            }
-            press = -1;
+            m.proc.ed_split = std::clamp(e.getEventRelativeTo(&m.view).y * 100 / std::max(1, m.view.getHeight()), 25, 75);
+            m.layout();
         }
     };
-    LibList samples{*this, 16}, banks{*this, 17};
-    juce::Viewport samples_vp, banks_vp;
 
-    // ---- the keyboard map ----
-    struct MapView : public juce::Component, public juce::DragAndDropTarget, public juce::FileDragAndDropTarget {
-        Impl& m;
-        std::vector<EditorModel::Zone> zs;
-        bool drop = false;
-        // a zone being dragged: its handle and where it is going
-        int drag_i = -1;
-        char handle = 0;
-        int k0 = 0;
-        struct { int kl, kh, vl, vh, orig; } r{};
-        bool moved = false;
-        explicit MapView(Impl& im) : m(im) {}
-        // inside the 2-pixel border (the page's .map)
-        float iw() const { return float(getWidth() - 4); }
-        float ih() const { return float(getHeight() - 4); }
-        float kx(float k) const { return 2 + k / 128.0f * iw(); }
-        float kw(float n) const { return n / 128.0f * iw(); }
-        float vy(float v) const { return 2 + (1 - (v + 1) / 128.0f) * ih(); }
-        int key_at(float x) const { return juce::jlimit(0, 127, int(std::floor((x - 2) / iw() * 128))); }
-        int vel_at(float y) const { return juce::jlimit(0, 127, int(std::lround((1 - (y - 2) / ih()) * 127))); }
-        bool is_sel(const EditorModel::Zone& z) const { return m.model.sel.sample == z.sample && m.model.sel.idx == z.idx; }
-        juce::Rectangle<float> zone_rect(const EditorModel::Zone& z, int kl, int kh, int vl, int vh) const
-        {
-            const int a = std::max(kl, z.lim.kl), b = std::min(kh, z.lim.kh), lo = std::max(vl, z.lim.vl), hi = std::min(vh, z.lim.vh);
-            return {kx(float(a)), vy(float(hi)), kw(float(b - a + 1)), float(hi - lo + 1) / 128.0f * ih()};
-        }
-        juce::Rectangle<float> rect_of(int i) const
-        {
-            const auto& z = zs[size_t(i)];
-            if (i == drag_i) return zone_rect(z, r.kl, r.kh, r.vl, r.vh);
-            return zone_rect(z, z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh);
-        }
-        void paint(juce::Graphics& g) override
-        {
-            const auto b = getLocalBounds().toFloat();
-            g.setColour(juce::Colours::white);
-            g.fillRect(b);
-            g.setColour(RULE);
-            for (int v = 32; v < 128; v += 32) {
-                const float y = vy(float(v - 1));
-                for (float x = 0; x < b.getWidth(); x += 6) g.drawHorizontalLine(int(y), x, std::min(x + 3, b.getWidth()));
-            }
-            for (int k = 0; k < 128; k += 12) g.drawVerticalLine(int(kx(float(k))), 0, b.getHeight());
-            if (zs.empty()) {
-                g.setColour(MUTE);
-                g.setFont(body(14));
-                g.drawText(m.model.programs.empty() ? "Read the sampler's memory, then pick a program." : "This program is empty. Drag samples or WAV files here.",
-                           getLocalBounds(), juce::Justification::centred);
-            }
-            int sel_i = -1;
-            g.saveState();
-            g.reduceClipRegion(getLocalBounds().reduced(2));
-            for (int pass = 0; pass < 2; pass++)
-                for (int i = 0; i < int(zs.size()); i++) {
-                    const auto& z = zs[size_t(i)];
-                    const bool s = i == drag_i || (drag_i < 0 && is_sel(z));
-                    if ((pass == 0) == s) continue;    // the selected one on top
-                    if (s) sel_i = i;
-                    const auto rc = rect_of(i);
-                    if (rc.getWidth() <= 0 || rc.getHeight() <= 0) continue;
-                    g.setColour(z.bank.empty() ? BLUE.withAlpha(0.30f) : YELLOW.withAlpha(0.45f));
-                    g.fillRect(rc);
-                    g.setColour(s ? RED : INK);
-                    g.drawRect(rc.getIntersection(b.reduced(2)), s ? 3.0f : 2.0f);
-                    g.setFont(body(12));
-                    const int tw = std::min(int(rc.getWidth()) - 4, (body(12)).getStringWidth(z.sample) + 8);
-                    if (tw > 6) {
-                        const juce::Rectangle<float> lr(rc.getX() + 2, rc.getY() + 2, float(tw), 16);
-                        g.setColour(juce::Colours::white.withAlpha(0.75f));
-                        g.fillRect(lr);
-                        g.setColour(INK);
-                        g.drawText(z.sample, lr.reduced(4, 0), juce::Justification::centredLeft, true);
-                    }
-                }
-            g.restoreState();
-            if (sel_i >= 0) {                          // the root key
-                const int orig = sel_i == drag_i ? r.orig : zs[size_t(sel_i)].orig;
-                const float x = kx(float(orig) + 0.5f);
-                juce::Path p;
-                p.addTriangle(x - 5, b.getHeight() - 2, x + 5, b.getHeight() - 2, x, b.getHeight() - 10);
-                g.setColour(RED);
-                g.fillPath(p);
-            }
-            g.setColour(INK);
-            g.drawRect(b, 2);
-            if (drop) { g.setColour(YELLOW); g.drawRect(b.reduced(2), 4); }
-        }
-        // the zone under the mouse (the selected one first) and the edge handle
-        int hit(juce::Point<float> p, char& h) const
-        {
-            std::vector<int> order;
-            for (int i = 0; i < int(zs.size()); i++) if (is_sel(zs[size_t(i)])) order.push_back(i);
-            for (int i = int(zs.size()) - 1; i >= 0; i--) if (!is_sel(zs[size_t(i)])) order.push_back(i);
-            for (int i : order) {
-                const auto rc = rect_of(i);
-                if (rc.getWidth() <= 0 || rc.getHeight() <= 0) continue;
-                if (!rc.expanded(4).contains(p)) continue;
-                h = 0;
-                if (is_sel(zs[size_t(i)])) {           // the handles of the selected zone
-                    if (std::abs(p.x - rc.getX()) <= 5) h = 'l';
-                    else if (std::abs(p.x - rc.getRight()) <= 5) h = 'r';
-                    else if (std::abs(p.y - rc.getY()) <= 4) h = 't';
-                    else if (std::abs(p.y - rc.getBottom()) <= 4) h = 'b';
-                }
-                if (!h && !rc.contains(p)) continue;
-                return i;
-            }
-            return -1;
-        }
-        void mouseMove(const juce::MouseEvent& e) override
-        {
-            char h = 0;
-            const int i = hit(e.position, h);
-            setMouseCursor(i < 0 ? juce::MouseCursor::NormalCursor
-                           : h == 'l' || h == 'r' ? juce::MouseCursor::LeftRightResizeCursor
-                           : h == 't' || h == 'b' ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::DraggingHandCursor);
-        }
-        void mouseDown(const juce::MouseEvent& e) override
-        {
-            char h = 0;
-            const int i = hit(e.position, h);
-            if (i < 0) return;
-            const auto& z = zs[size_t(i)];
-            { std::lock_guard<std::recursive_mutex> l(m.model.m); m.model.sel = {z.sample, z.idx}; }
-            drag_i = i;
-            handle = h ? h : 'm';
-            k0 = key_at(e.position.x);
-            r = {z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh, z.orig};
-            moved = false;
-            m.render_zone();
-            m.render_params();
-            repaint();
-        }
-        void mouseDrag(const juce::MouseEvent& e) override
-        {
-            if (drag_i < 0) return;
-            moved = true;
-            const auto& z = zs[size_t(drag_i)];
-            const int k = key_at(e.position.x), v = vel_at(e.position.y);
-            if (handle == 'l') r.kl = std::min(k, r.kh);
-            else if (handle == 'r') r.kh = std::max(k, r.kl);
-            else if (handle == 't') r.vh = std::max(v, r.vl);
-            else if (handle == 'b') r.vl = std::min(v, r.vh);
-            else {
-                const int d = std::max(-z.raw.kl, std::min(127 - z.raw.kh, k - k0));
-                r.kl = z.raw.kl + d; r.kh = z.raw.kh + d; r.orig = juce::jlimit(0, 127, z.orig + d);
-            }
-            m.set_status(juce::String(z.sample) + ": keys " + ed::note_name(r.kl) + "–" + ed::note_name(r.kh) + ", velocity " + juce::String(r.vl) + "–" +
-                         juce::String(r.vh), false);
-            repaint();
-        }
-        void mouseUp(const juce::MouseEvent&) override
-        {
-            if (drag_i < 0) return;
-            const auto z = zs[size_t(drag_i)];
-            const auto rr = r;
-            const bool mv = moved;
-            drag_i = -1;
-            if (!mv) return;
-            // shown where it went until the sampler's answer comes back
-            for (auto& zz : zs)
-                if (zz.idx == z.idx && zz.sample == z.sample) {
-                    zz.raw = {rr.kl, rr.kh, rr.vl, rr.vh};
-                    zz.orig = rr.orig;
-                }
-            repaint();
-            m.model.set_zone_range(z, rr.kl, rr.kh, rr.vl, rr.vh, rr.orig);
-        }
-        // library items and files dropped on the map
-        bool isInterestedInDragSource(const SourceDetails& d) override { return d.description.toString().startsWith("a5k:"); }
-        void itemDragEnter(const SourceDetails&) override { drop = true; repaint(); }
-        void itemDragExit(const SourceDetails&) override { drop = false; repaint(); }
-        void itemDropped(const SourceDetails& d) override
-        {
-            drop = false;
-            repaint();
-            if (m.model.programs.empty()) { m.set_status("Read the sampler's memory first.", false); return; }
-            const juce::String s = d.description.toString().fromFirstOccurrenceOf("a5k:", false, false);
-            const int type = s.upToFirstOccurrenceOf(":", false, false).getIntValue();
-            juce::StringArray names;
-            names.addLines(s.fromFirstOccurrenceOf(":", false, false));                // (one name per line: the selected ones)
-            std::set<std::string> banks_done;                                           // a sample that belongs to a bank goes in as its bank (once)
-            for (const auto& n : names) {
-                if (n.isEmpty()) continue;
-                const std::string b = type == 16 ? m.model.bank_of_sample(n.toStdString()) : std::string();
-                if (b.empty()) { m.model.link(m.model.prog, n.toStdString(), type, true); continue; }
-                if (!banks_done.insert(b).second) continue;
-                if (m.model.in_program(m.model.prog, b, 17)) { m.set_status("Bank " + juce::String(b) + " (with " + n + ") is in this program already.", false); continue; }
-                m.model.link(m.model.prog, b, 17, true, "Added bank " + b + ": " + n.toStdString() + " belongs to it, and the sampler links the bank.");
-            }
-        }
-        static bool audio_file(const juce::String& f)
-        {
-            const juce::String x = juce::File(f).getFileExtension().toLowerCase();
-            return x == ".wav" || x == ".wave" || x == ".aif" || x == ".aiff" || x == ".aifc";
-        }
-        bool isInterestedInFileDrag(const juce::StringArray& files) override { for (auto& f : files) if (audio_file(f)) return true; return false; }
-        void fileDragEnter(const juce::StringArray&, int, int) override { drop = true; repaint(); }
-        void fileDragExit(const juce::StringArray&) override { drop = false; repaint(); }
-        void filesDropped(const juce::StringArray& files, int x, int) override
-        {
-            drop = false;
-            repaint();
-            if (m.model.programs.empty()) { m.set_status("Read the sampler's memory first.", false); return; }
-            std::vector<juce::File> fs;
-            for (auto& f : files) if (audio_file(f)) fs.push_back(juce::File(f));
-            if (fs.empty()) { m.set_status("Drop WAV or AIFF files.", false); return; }
-            m.model.import_files(fs, m.model.prog, key_at(float(x)));
-        }
-    };
+    Browser browser{*this};
     MapView map{*this};
-
-    // ---- the keyboard: plays the program (MIDI channel 1 = the basic channel by default) ----
-    struct Keys : public juce::Component {
-        Impl& m;
-        int held = -1;
-        explicit Keys(Impl& im) : m(im) { setTitle("Click to play"); }
-        static bool black(int k) { const int n = k % 12; return n == 1 || n == 3 || n == 6 || n == 8 || n == 10; }
-        void paint(juce::Graphics& g) override
-        {
-            const float w = float(getWidth()) / 128, h = float(getHeight());
-            g.setColour(juce::Colours::white);
-            g.fillAll();
-            for (int k = 0; k < 128; k++) {
-                const float x = float(k) * w;
-                if (black(k)) { g.setColour(k == held ? YELLOW : INK); g.fillRect(x, 0.0f, w, h * 0.6f); }
-                else {
-                    if (k == held) { g.setColour(YELLOW); g.fillRect(x, 0.0f, w, h); }
-                    g.setColour(RULE);
-                    g.fillRect(x + w - 1, 0.0f, 1.0f, h);
-                }
-            }
-            g.setColour(INK);
-            g.drawRect(getLocalBounds().toFloat(), 2);
-            g.setColour(juce::Colours::white);
-            g.fillRect(2, 0, getWidth() - 4, 0);
-        }
-        void mouseDown(const juce::MouseEvent& e) override
-        {
-            held = juce::jlimit(0, 127, int(e.position.x / float(getWidth()) * 128));
-            m.proc.play_note(held, true);
-            repaint();
-        }
-        void mouseUp(const juce::MouseEvent&) override
-        {
-            if (held >= 0) m.proc.play_note(held, false);
-            held = -1;
-            repaint();
-        }
-    };
-    Keys keys{*this};
-
-    // ---- the rest ----
-    juce::TextButton read{"Read memory"}, remove;
-    juce::ComboBox size_box;                           // Size: the window's scale, % of the panel's
-    juce::ComboBox prog_box;
-    juce::String prog_info, zone_name, zone_text;
-    std::vector<std::unique_ptr<juce::TextButton>> tab_buttons;
-    struct Params : public juce::Component {} params;
-    std::vector<std::unique_ptr<juce::Component>> rows;
-    struct Content : public juce::Component {
-        Impl& m;
-        explicit Content(Impl& im) : m(im) {}
-        void paint(juce::Graphics& g) override { m.paint_content(g); }
-    } content{*this};
+    ZoneTable table{*this};
+    WaveView wave{*this};
+    KeysView keys{*this};
+    Split split{*this};
+    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy page"}, paste{"Paste page"}, fit{"All keys"}, zoom_zones{"Fit zones"};
+    juce::ComboBox prog_box, size_box;
+    std::vector<std::unique_ptr<juce::TextButton>> upper_tabs, page_tabs;
+    struct PageBody : juce::Component {} body;
     juce::Viewport vp;
-    // where things are (content coordinates), set by layout()
-    juce::Rectangle<int> r_header, r_status, r_lib_s, r_lib_b, r_hint, r_prog, r_axis, r_zone, r_tabs;
-    std::vector<std::pair<juce::Rectangle<int>, juce::String>> tab_groups;
-    int x0 = 0, w0 = 0;
+    std::vector<std::unique_ptr<Module>> modules;
+    std::string built;                                 // what the page's controls were made for
+    juce::Rectangle<int> r_top, r_utabs, r_ptabs, r_status, r_meter, r_zone, r_prog_label;
+    float level[2] = {};
+    std::array<uint32_t, 4> notes_seen{};
+    juce::TooltipWindow tips{&view, 600};
+    std::optional<std::pair<int, juce::int64>> sounding;   // a note played by audition(), and when it stops
+    struct { juce::String group; std::vector<std::pair<int, int>> v; } clip;   // a page copied: (index in sample_params, value)
 
-    Impl(EditorView& v, Processor& p) : view(v), proc(p), model(p)
+    Impl(EditorView& v, Processor& p) : EditorHost(p), view(v)
     {
         view.setLookAndFeel(&lnf);
-        view.addAndMakeVisible(vp);
-        vp.setViewedComponent(&content, false);
+        for (juce::Component* c : {(juce::Component*)&browser, (juce::Component*)&map, (juce::Component*)&table, (juce::Component*)&wave, (juce::Component*)&keys, (juce::Component*)&split,
+                                   (juce::Component*)&read, (juce::Component*)&undo_b, (juce::Component*)&redo_b, (juce::Component*)&prev, (juce::Component*)&next, (juce::Component*)&copy,
+                                   (juce::Component*)&paste, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
+            view.addAndMakeVisible(c);
+        vp.setViewedComponent(&body, false);
         vp.setScrollBarsShown(true, false);
         vp.setScrollBarThickness(10);
         read.getProperties().set("primary", true);
-        read.onClick = [this] { model.read_all(); };
-        for (int p : {75, 90, 100, 110, 125, 150, 175, 200, 250, 300}) size_box.addItem("Size " + juce::String(p) + "%", p);
+        read.setTooltip("Read the programs, samples and banks in the sampler (the sound pauses meanwhile)");
+        read.onClick = [this] { history.clear(); model.read_all(); };
+        undo_b.onClick = [this] { undo(); };
+        redo_b.onClick = [this] { redo(); };
+        prev.setTitle("Previous program");
+        next.setTitle("Next program");
+        prev.onClick = [this] { step_program(-1); };
+        next.onClick = [this] { step_program(1); };
+        prog_box.setTitle("Program");
+        prog_box.onChange = [this] { if (const int id = prog_box.getSelectedId(); id > 0) open_program(juce::String(id).paddedLeft('0', 3).toStdString()); };
+        for (int pc : {75, 90, 100, 110, 125, 150, 175, 200, 250, 300}) size_box.addItem("Size " + juce::String(pc) + "%", pc);
         size_box.setSelectedId(100, juce::dontSendNotification);
-        size_box.setTooltip("The editor's size: a percentage of the panel's scale");
+        size_box.setTitle("The editor's size");
         size_box.onChange = [this] { if (view.on_size && size_box.getSelectedId() > 0) view.on_size(size_box.getSelectedId()); };
-        content.addAndMakeVisible(size_box);
-        remove.onClick = [this] { remove_selected(); };
-        prog_box.onChange = [this] {
-            const int id = prog_box.getSelectedId();
-            if (id > 0) model.select_program(juce::String(id).paddedLeft('0', 3).toStdString());
-        };
-        samples_vp.setViewedComponent(&samples, false);
-        banks_vp.setViewedComponent(&banks, false);
-        for (auto* vv : {&samples_vp, &banks_vp}) { vv->setScrollBarsShown(true, false); vv->setScrollBarThickness(8); }
-        for (juce::Component* c : {(juce::Component*)&read, (juce::Component*)&remove, (juce::Component*)&prog_box, (juce::Component*)&samples_vp,
-                                   (juce::Component*)&banks_vp, (juce::Component*)&map, (juce::Component*)&keys, (juce::Component*)&params})
-            content.addAndMakeVisible(c);
-        model.on_change = [this] { render(); };
-        model.on_status = [this](const juce::String& t, bool b) { set_status(t, b); };
-        for (auto* g : GROUPS) add_tab(g);
-        for (auto* g : PTABS) add_tab(g);
-        render();
+        copy.setTooltip("Copy this page's values from the zone shown");
+        paste.setTooltip("Set the copied values on every selected zone");
+        copy.onClick = [this] { copy_page(); };
+        paste.onClick = [this] { paste_page(); };
+        fit.onClick = [this] { axis.set(0, 128); axis_changed(); };
+        zoom_zones.onClick = [this] { fit_zones(); };
+        for (const char* t : {"Keymap", "Zones", "Waveform"}) add_tab(upper_tabs, t, th::SAMPLE, [this, t] { set_upper(t); });
+        for (const auto& pg : PAGES) add_tab(page_tabs, pg.title, page_colour(pg.group), [this, t = pg.title] { set_page(t); });
+        model.on_change = [this] { refresh(); };
+        model.on_status = [this](const juce::String& t, bool b) { status_text = t; busy = b; view.repaint(r_status); };
+        body.addMouseListener(this, true);
+        refresh();
+        startTimerHz(30);
     }
-    ~Impl()
+    ~Impl() override
     {
+        stopTimer();
+        if (sounding) play(sounding->first, false, 0);
+        body.removeMouseListener(this);
         model.on_change = nullptr;
         model.on_status = nullptr;
+        modules.clear();
+        vp.setViewedComponent(nullptr, false);
         view.setLookAndFeel(nullptr);
     }
-
-    void add_tab(const char* name)
+    void add_tab(std::vector<std::unique_ptr<juce::TextButton>>& to, const char* name, juce::Colour c, std::function<void()> fn)
     {
         auto b = std::make_unique<juce::TextButton>(name);
-        b->setClickingTogglesState(false);
-        b->onClick = [this, n = juce::String(name)] { tab = n; render_tabs(); render_params(); };
-        content.addAndMakeVisible(*b);
-        tab_buttons.push_back(std::move(b));
+        b->getProperties().set("tab", true);
+        b->getProperties().set("accent", juce::int64(c.getARGB()));
+        b->onClick = std::move(fn);
+        view.addAndMakeVisible(*b);
+        to.push_back(std::move(b));
     }
+    static const Page& page_of(const juce::String& title) { for (const auto& p : PAGES) if (title == p.title) return p; return PAGES[0]; }
 
-    void set_status(const juce::String& t, bool b)
+    // ---- what is shown ----
+    void set_upper(const juce::String& u)
     {
-        status_text = t;
-        busy = b;
-        content.repaint(r_status);
+        upper = u;
+        if (u == "Waveform" && !page_of(page).program) page = "Wave";
+        layout();
+        refresh();
     }
-
-    void audition(const std::string& name)
+    void set_page(const juce::String& p)
     {
-        std::lock_guard<std::recursive_mutex> l(model.m);
-        model.sel = {};
-        for (const auto& z : model.zones(model.prog))
-            if (z.sample == name || z.bank == name) { model.sel = {z.sample, z.idx}; break; }
-        render();
+        const bool same = page == p;
+        page = p;
+        if (p == "Wave") upper = "Waveform";
+        layout();
+        refresh();
+        if (!same) vp.setViewPosition(0, 0);
     }
-
-    void remove_selected()
+    void open_program(const std::string& n)
     {
-        std::string name;
-        int type = 16;
+        { std::lock_guard<std::recursive_mutex> l(model.m); if (!model.programs.count(n)) return; }
+        picked.clear();
+        model.select_program(n);
+        cued.clear();
+        cue();
+        refresh();
+    }
+    void step_program(int d)
+    {
+        std::string to;
         {
             std::lock_guard<std::recursive_mutex> l(model.m);
-            const auto* z = current_zone();
-            if (!z) return;
-            const auto& e = model.programs[model.prog].entries[size_t(z->idx)];
-            name = e.name;
-            type = e.type;
-            model.sel = {};
+            const int now = juce::String(model.prog).getIntValue();
+            for (int i = now + d; i >= 1 && i <= 128 && to.empty(); i += d) {
+                const auto it = model.programs.find(juce::String(i).paddedLeft('0', 3).toStdString());
+                if (it != model.programs.end() && !it->second.entries.empty()) to = it->first;
+            }
         }
-        model.link(model.prog, name, type, false);
+        if (!to.empty()) open_program(to);
     }
-
-    std::vector<EditorModel::Zone> zone_cache;
-    const EditorModel::Zone* current_zone()
+    void show_in_program(const std::string& name)      // a sample or bank clicked in the browser: its zones selected on the map
     {
-        zone_cache = model.zones(model.prog);
-        for (const auto& z : zone_cache) if (z.sample == model.sel.sample && z.idx == model.sel.idx) return &z;
-        return nullptr;
+        std::set<ZoneKey> k;
+        for (const auto& z : model.zones(model.prog)) if (z.sample == name || z.bank == name) k.insert(key_of(z));
+        if (!k.empty()) select(k, *k.begin());
+    }
+    void fit_zones()
+    {
+        int a = 127, b = 0;
+        for (const auto& z : model.zones(model.prog)) { a = std::min(a, z.k0); b = std::max(b, z.k1); }
+        if (a > b) return;
+        axis.set(float(a) - 1, float(b - a + 3));
+        axis_changed();
     }
 
-    // ---- render: everything again from the model ----
-    void render()
+    // ---- everything again from the model; the page's controls are made again only when they stand for something else ----
+    void refresh()
     {
         std::lock_guard<std::recursive_mutex> l(model.m);
-        render_library();
-        render_programs();
-        map.zs = model.zones(model.prog);
-        map.drag_i = -1;
-        map.repaint();
-        render_zone();
-        render_tabs();
-        render_params();
-    }
-    void render_library()
-    {
-        auto fill = [&](LibList& list, int type) {
-            std::set<std::string> names;
-            for (const auto& o : model.objects) if (o.type == type) names.insert(o.name);
-            list.member.clear();
-            std::set<juce::String> kept;                                                // (the selection stays on the same names)
-            for (int i : list.sel) if (i < int(list.items.size())) kept.insert(list.items[size_t(i)].first);
-            list.items.clear();
-            list.sel.clear();
-            list.anchor = -1;
-            for (const auto& n : names) {
-                juce::String note;
-                if (type == 17) { auto it = model.banks.find(n); if (it != model.banks.end()) note = juce::String(int(it->second.members.size())) + " samples"; }
-                if (type == 16) if (const auto b = model.bank_of_sample(n); !b.empty()) { note = "in " + juce::String(b); list.member.insert(juce::String(n)); }
-                list.items.push_back({n, note});
-                if (kept.count(juce::String(n))) list.sel.insert(int(list.items.size()) - 1);
-            }
-            list.repaint();
-        };
-        fill(samples, 16);
-        fill(banks, 17);
-    }
-    void render_programs()
-    {
+        const auto zs = model.zones(model.prog);
+        std::set<ZoneKey> there;
+        for (const auto& z : zs) there.insert(key_of(z));
+        if (!model.sel.sample.empty() && !there.count({model.sel.sample, model.sel.idx})) model.sel = {};
+        if (!model.sel.sample.empty()) picked.insert({model.sel.sample, model.sel.idx});
+        for (auto it = picked.begin(); it != picked.end();) it = there.count(*it) ? std::next(it) : picked.erase(it);
+        browser.refresh();
         prog_box.clear(juce::dontSendNotification);
         for (const auto& [n, p] : model.programs)
-            prog_box.addItem(juce::String(n) + (!p.name.empty() ? "  " + juce::String(p.name) : p.empty ? juce::String() : juce::String("  (empty)")),
-                             juce::String(n).getIntValue());
-        prog_box.setSelectedId(juce::String(model.prog.empty() ? "001" : model.prog).getIntValue(), juce::dontSendNotification);
-        auto it = model.programs.find(model.prog);
-        prog_info = it != model.programs.end() && !it->second.empty
-                        ? juce::String(int(it->second.entries.size())) + (it->second.entries.size() == 1 ? " sample or bank" : " samples and banks")
-                        : juce::String();
-        content.repaint(r_prog);
+            prog_box.addItem(juce::String(n) + "  " + (p.name.empty() ? juce::String(p.empty ? "empty" : "") : juce::String(p.name)), juce::String(n).getIntValue());
+        prog_box.setTextWhenNothingSelected("No program");
+        prog_box.setSelectedId(juce::String(model.prog).getIntValue(), juce::dontSendNotification);
+        refresh_values();
+        build_page();
     }
-    void render_zone()
+    void refresh_values()                              // the values, where they stand
     {
-        const auto* z = current_zone();
-        zone_name = z ? juce::String(z->sample) : juce::String();
-        zone_text = z ? (z->bank.empty() ? juce::String() : "in bank " + juce::String(z->bank) + ", ") + "keys " + ed::note_name(z->k0) + "–" +
-                            ed::note_name(z->k1) + ", velocity " + juce::String(z->v0) + "–" + juce::String(z->v1) + ", root " + ed::note_name(z->orig)
-                      : juce::String();
-        remove.setButtonText(z && !z->bank.empty() ? "Remove bank from program" : "Remove from program");
-        remove.setVisible(z != nullptr);
-        layout();
-        content.repaint();
+        map.refresh();
+        if (table.isVisible()) table.refresh();
+        if (wave.isVisible()) wave.refresh();
+        keys.repaint();
+        for (auto& m : modules) m->refresh();
+        undo_b.setEnabled(history.can_undo());
+        redo_b.setEnabled(history.can_redo());
+        undo_b.setTooltip(history.can_undo() ? "Undo: " + juce::String(history.undo_label()) : juce::String());
+        redo_b.setTooltip(history.can_redo() ? "Redo: " + juce::String(history.redo_label()) : juce::String());
+        const Page& pg = page_of(page);
+        const bool copies = !pg.program && juce::String(pg.group) != "Wave" && juce::String(pg.group) != "In this program";
+        copy.setVisible(copies);
+        paste.setVisible(copies);
+        copy.setEnabled(!model.sel.sample.empty());
+        paste.setEnabled(!model.sel.sample.empty() && clip.group == pg.group);
+        view.repaint(r_zone);
     }
-    void render_tabs()
+    std::vector<Zone> picked_zones()
     {
-        for (auto& b : tab_buttons) {
-            const bool on = b->getButtonText() == tab;
-            b->getProperties().set("primary", on);
-            b->repaint();
-        }
+        std::vector<Zone> v;
+        for (const auto& z : model.zones(model.prog)) if (picked.count(key_of(z))) v.push_back(z);
+        return v;
+    }
+    std::optional<Zone> primary()
+    {
+        for (const auto& z : model.zones(model.prog)) if (key_of(z) == ZoneKey{model.sel.sample, model.sel.idx}) return z;
+        return {};
     }
 
-    // ---- the parameters of the tab ----
-    void add_row(std::unique_ptr<juce::Component> c)
+    // ---- edits: each a step to undo ----
+    static juce::int64 gesture() { return juce::Desktop::getInstance().getMouseButtonClickCounter(); }
+    void record(const std::string& id, const juce::String& label, edtools::History::Fn undo_fn, edtools::History::Fn redo_fn)
     {
-        params.addAndMakeVisible(*c);
-        rows.push_back(std::move(c));
+        if (group) group->push_back({std::move(undo_fn), std::move(redo_fn)});
+        else history.push(id, label.toStdString(), gesture(), std::move(undo_fn), std::move(redo_fn));
     }
-    void render_params()
+    void as_one(const juce::String& label, const std::function<void()>& fn)
+    {
+        std::vector<std::pair<edtools::History::Fn, edtools::History::Fn>> steps;
+        group = &steps;
+        fn();
+        group = nullptr;
+        if (steps.empty()) return;
+        static int n = 0;
+        history.push("group" + std::to_string(++n), label.toStdString(), gesture(), [steps] { for (auto it = steps.rbegin(); it != steps.rend(); ++it) it->first(); },
+                     [steps] { for (const auto& s : steps) s.second(); });
+        refresh_values();
+    }
+    void undo() { if (history.can_undo()) { const juce::String t = history.undo_label(); history.undo(); refresh(); say("Undone: " + t); } }
+    void redo() { if (history.can_redo()) { const juce::String t = history.redo_label(); history.redo(); refresh(); say("Redone: " + t); } }
+    void say(const juce::String& t) { status_text = t; view.repaint(r_status); }
+
+    int zone_value(const Zone& z, const SampleParam& p, bool* known = nullptr)
     {
         std::lock_guard<std::recursive_mutex> l(model.m);
-        rows.clear();
-        if (is_ptab(tab)) render_prog_params();
-        else render_sample_params();
-        layout();
+        const auto s = model.samples.find(z.sample);
+        const auto b = z.bank.empty() ? model.banks.end() : model.banks.find(z.bank);
+        const bool bank = b != model.banks.end() && model.bank_enabled(&b->second, p.p2);
+        if (known) *known = bank || s != model.samples.end();
+        if (!bank && s == model.samples.end()) return 0;
+        return EditorModel::read_param(p, bank ? b->second.block : s->second.block);
     }
-    void render_sample_params()
+    bool from_bank(const Zone& z, const SampleParam& p)
     {
-        const auto* zp = current_zone();
-        if (!zp) { add_row(std::make_unique<TextRow>("Select a sample on the map to edit it.", true)); return; }
-        const EditorModel::Zone z = *zp;
-        if (tab == "In this program") {
-            const auto& e = model.programs[model.prog].entries[size_t(z.idx)];
-            const std::string pn = model.prog;
-            for (const auto& p : ed::easy_params()) {
-                const int raw = e.ee[size_t(p.off)], v = p.min < 0 && raw > 127 ? raw - 256 : raw;
-                auto row = std::make_unique<ParamRow>(p.label, v, p.min, p.max, p.note != 0, ed::easy_show(p), false);
-                row->on_set = [this, pn, idx = z.idx, p](int nv) { model.set_easy(pn, idx, p, nv); };
-                add_row(std::move(row));
+        std::lock_guard<std::recursive_mutex> l(model.m);
+        const auto b = z.bank.empty() ? model.banks.end() : model.banks.find(z.bank);
+        return b != model.banks.end() && model.bank_enabled(&b->second, p.p2);
+    }
+    void edit_sample(const std::vector<Zone>& zs, const SampleParam& p, int v)
+    {
+        // the keys, velocities and root: as on the map (low stays below high, the program's limits follow)
+        if (p.p2 == 6 || p.p2 == 10 || p.p2 == 11 || p.p2 == 37 || p.p2 == 38) {
+            std::vector<std::pair<Zone, Range>> to;
+            for (const auto& z : zs) {
+                Range r{z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh, z.orig};
+                for (const auto& now : model.zones(model.prog)) if (key_of(now) == key_of(z)) r = {now.raw.kl, now.raw.kh, now.raw.vl, now.raw.vh, now.orig};
+                Zone cur = z;
+                cur.raw = {r.kl, r.kh, r.vl, r.vh};
+                cur.orig = r.orig;
+                if (p.p2 == 6) r.orig = v;
+                if (p.p2 == 10) r.kh = std::max(v, r.kl);
+                if (p.p2 == 11) r.kl = std::min(v, r.kh);
+                if (p.p2 == 37) r.vh = std::max(v, r.vl);
+                if (p.p2 == 38) r.vl = std::min(v, r.vh);
+                to.push_back({cur, r});
             }
+            set_ranges(to, p.label);
             return;
         }
-        auto sit = model.samples.find(z.sample);
-        if (sit == model.samples.end()) return;
-        const EditorModel::Bank* b = nullptr;
-        if (!z.bank.empty()) { auto bit = model.banks.find(z.bank); if (bit != model.banks.end()) b = &bit->second; }
-        if (tab == "Mapping") {
-            auto nm = std::make_unique<NameRow>("Sample name (up to 16 characters); programs and banks that use the sample keep it",
-                                                juce::String(z.sample), 16, "Rename sample");
-            nm->on_run = [this, from = z.sample](const juce::String& t) { model.rename_sample(from, t.toStdString()); };
-            add_row(std::move(nm));
+        std::vector<std::pair<Zone, int>> was;
+        std::string id = "s" + std::to_string(p.p2) + "." + std::to_string(p.sub) + "." + std::to_string(p.sub2);
+        std::set<std::string> seen;                    // (zones that share a bank or a sample share the value)
+        for (const auto& z : zs) {
+            const std::string t = from_bank(z, p) ? "b" + z.bank : "s" + z.sample;
+            if (!seen.insert(t).second) continue;
+            was.push_back({z, zone_value(z, p)});
+            id += "/" + t;
         }
-        if (tab == "Wave" && z.bank.empty()) {
-            static int trim_mode = 3, tempo = 0, remix_var = 0, remix_slices = 0;
-            juce::StringArray tempos{"Tempo: find it"};
-            for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
-            auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop (the tempo is for bars)",
-                                                  juce::StringArray{"Trim the silence only", "Trim and loop the whole (phrases)", "Trim and find a sustain loop (tones)",
-                                                                    "Trim and loop whole bars (beats)"},
-                                                  trim_mode, tempos, tempo, "Auto trim & loop");
-            trim->on_run = [this, z](int mode, int t) { model.auto_trim_loop(z, mode, t > 0 ? 59 + t : 0); };
-            add_row(std::move(trim));
-            auto rmx = std::make_unique<ToolRow>("Loop remix: the loop cut into slices in a new order, some of them changed, as a new sample in place of this one",
-                                                 juce::StringArray{"Normal1", "Normal2", "Reverse1", "Reverse2", "Break", "LoFi", "Pitch", "Gate"}, remix_var,
-                                                 juce::StringArray{"8 slices", "16 slices"}, remix_slices, "Remix to a new sample");
-            rmx->on_run = [this, z](int var, int sl) { model.loop_remix(z, var, sl == 1 ? 16 : 8); };
-            add_row(std::move(rmx));
-        }
-        for (const auto& p : ed::sample_params()) {
-            if (tab != p.group) continue;
-            const bool from_bank = b && model.bank_enabled(b, p.p2);
-            const int v = EditorModel::read_param(p, from_bank ? b->block : sit->second.block);
-            auto row = std::make_unique<ParamRow>(p.label, v, p.min, p.max, p.note != 0, ed::sample_show(p), from_bank);
-            row->on_set = [this, z, p](int nv) { model.set_param(z, p, nv); };
-            add_row(std::move(row));
-        }
+        const auto apply = [this, was, p](std::optional<int> x) { for (const auto& [z, old] : was) model.set_param(z, p, x.value_or(old)); };
+        record(id, p.label, [apply] { apply({}); }, [apply, v] { apply(v); });
+        apply(v);
+        refresh_values();
     }
-    void render_prog_params()
+    void edit_easy(const std::vector<Zone>& zs, const EasyParam& p, int v)
     {
-        auto pit = model.programs.find(model.prog);
-        if (pit == model.programs.end()) { add_row(std::make_unique<TextRow>("Read the sampler's memory, then pick a program.", true)); return; }
-        auto it = model.pparams.find(model.prog);
-        if (it == model.pparams.end()) {
-            add_row(std::make_unique<TextRow>("Reading program " + juce::String(model.prog) + "'s settings…", true));
+        const std::string pn = model.prog;
+        std::vector<std::pair<int, int>> was;
+        std::string id = "e" + pn + "." + std::to_string(p.p4);
+        for (const auto& z : zs) {
+            if (std::any_of(was.begin(), was.end(), [&](const auto& w) { return w.first == z.idx; })) continue;
+            was.push_back({z.idx, easy_value(z, p)});
+            id += "/" + std::to_string(z.idx);
+        }
+        const auto apply = [this, was, p, pn](std::optional<int> x) { for (const auto& [i, old] : was) model.set_easy(pn, i, p, x.value_or(old)); };
+        record(id, p.label, [apply] { apply({}); }, [apply, v] { apply(v); });
+        apply(v);
+        refresh_values();
+    }
+    int easy_value(const Zone& z, const EasyParam& p)
+    {
+        std::lock_guard<std::recursive_mutex> l(model.m);
+        const auto it = model.programs.find(model.prog);
+        if (it == model.programs.end() || z.idx < 0 || z.idx >= int(it->second.entries.size())) return 0;
+        const auto& ee = it->second.entries[size_t(z.idx)].ee;
+        if (size_t(p.off) >= ee.size()) return 0;
+        const int raw = ee[size_t(p.off)];
+        return p.min < 0 && raw > 127 ? raw - 256 : raw;
+    }
+    void set_ranges(const std::vector<std::pair<Zone, Range>>& to, const juce::String& what) override
+    {
+        const std::string pn = model.prog;
+        struct One { Zone z; Range was, now; int lim[4]; bool alone; };
+        std::vector<One> v;
+        std::string id = "r" + what.toStdString();
+        {
+            std::lock_guard<std::recursive_mutex> l(model.m);
+            const auto& es = model.programs[pn].entries;
+            for (const auto& [z, r] : to) {
+                One o{z, {z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh, z.orig}, r, {z.lim.kl, z.lim.kh, z.lim.vl, z.lim.vh}, z.idx >= 0 && z.idx < int(es.size()) && es[size_t(z.idx)].type == 16};
+                v.push_back(o);
+                id += "/" + z.sample + std::to_string(z.idx);
+            }
+        }
+        const auto redo_fn = [this, v, pn] { for (const auto& o : v) model.set_zone_range(pn, o.z, o.now.kl, o.now.kh, o.now.vl, o.now.vh, o.now.orig); };
+        const auto undo_fn = [this, v, pn] {
+            const auto ez = [](int p4) { for (const auto& x : ed::easy_params()) if (x.p4 == p4) return x; return ed::easy_params()[0]; };
+            for (const auto& o : v) {
+                Zone z = o.z;                          // (from where it is now, back)
+                z.raw = {o.now.kl, o.now.kh, o.now.vl, o.now.vh};
+                z.orig = o.now.orig;
+                model.set_zone_range(pn, z, o.was.kl, o.was.kh, o.was.vl, o.was.vh, o.was.orig);
+                if (!o.alone) continue;
+                if (o.now.kl < o.lim[0]) model.set_easy(pn, z.idx, ez(8), o.lim[0]);
+                if (o.now.kh > o.lim[1]) model.set_easy(pn, z.idx, ez(7), o.lim[1]);
+                if (o.now.vl < o.lim[2]) model.set_easy(pn, z.idx, ez(11), o.lim[2]);
+                if (o.now.vh > o.lim[3]) model.set_easy(pn, z.idx, ez(10), o.lim[3]);
+            }
+        };
+        record(id, what, undo_fn, redo_fn);
+        redo_fn();
+        refresh_values();
+    }
+    std::optional<int> prog_value(const std::vector<int>& at)
+    {
+        std::lock_guard<std::recursive_mutex> l(model.m);
+        const auto it = model.pparams.find(model.prog);
+        if (it == model.pparams.end()) return {};
+        const auto f = it->second.v.find(EditorModel::pkey(at));
+        return f == it->second.v.end() ? std::nullopt : std::optional<int>(f->second);
+    }
+    void edit_prog(const std::vector<int>& at, const juce::String& label, int v)
+    {
+        const std::string pn = model.prog;
+        const auto was = prog_value(at);
+        if (was) record("p" + pn + EditorModel::pkey(at), label, [this, pn, at, o = *was] { model.set_prog_param(pn, at, o, 1); }, [this, pn, at, v] { model.set_prog_param(pn, at, v, 1); });
+        model.set_prog_param(pn, at, v, 1);
+        refresh_values();
+    }
+    std::optional<int> fx_value(int e, int k)
+    {
+        std::lock_guard<std::recursive_mutex> l(model.m);
+        const auto it = model.pparams.find(model.prog);
+        if (it == model.pparams.end() || e >= int(it->second.fx.size()) || k >= int(it->second.fx[size_t(e)].size()) || !it->second.fx_have[size_t(e)][size_t(k)]) return {};
+        return it->second.fx[size_t(e)][size_t(k)];
+    }
+    void edit_fx(int e, int k, const juce::String& label, int v)
+    {
+        const std::string pn = model.prog;
+        const auto was = fx_value(e, k);
+        if (was) record("f" + pn + std::to_string(e) + "." + std::to_string(k), label, [this, pn, e, k, o = *was] { model.set_fx_param(pn, e, k, o); }, [this, pn, e, k, v] { model.set_fx_param(pn, e, k, v); });
+        model.set_fx_param(pn, e, k, v);
+        refresh_values();
+    }
+    void edit_fx_type(int e, int type)
+    {
+        const std::string pn = model.prog;
+        const int was = prog_value({1, 21, e, 4, 0, 0}).value_or(0);
+        std::vector<int> v;
+        std::vector<bool> have;
+        {
+            std::lock_guard<std::recursive_mutex> l(model.m);
+            const auto it = model.pparams.find(pn);
+            if (it != model.pparams.end() && e < int(it->second.fx.size())) { v = it->second.fx[size_t(e)]; have = it->second.fx_have[size_t(e)]; }
+        }
+        record("t" + pn + std::to_string(e) + "." + std::to_string(type), "Effect " + juce::String(e + 1) + " type", [this, pn, e, was, v, have] { model.restore_fx(pn, e, was, v, have); },
+               [this, pn, e, type] { model.set_fx_type(pn, e, type); });
+        model.set_fx_type(pn, e, type);
+        refresh_values();
+    }
+
+    // ---- parameters as the controls see them ----
+    P sample_p(const SampleParam& s, const Zone& z, bool all)   // all: a change goes to every selected zone
+    {
+        auto p = std::make_shared<Param>();
+        p->label = s.label;
+        p->min = s.min;
+        p->max = s.max;
+        p->note = s.note != 0;
+        p->show = ed::sample_show(s);
+        p->bank = from_bank(z, s);
+        p->neutral = s.p2 == 50 ? 64 : s.min < 0 && s.max > 0 ? 0 : s.min;
+        p->resettable = s.p2 == 50 || (s.min < 0 && s.max > 0);
+        p->get = [this, z, s]() -> std::optional<int> { bool known = false; const int v = zone_value(z, s, &known); return known ? std::optional<int>(v) : std::nullopt; };
+        if (all) p->mixed = [this, z, s] { if (picked.size() < 2) return false; const int v = zone_value(z, s); for (const auto& q : picked_zones()) if (zone_value(q, s) != v) return true; return false; };
+        p->set = [this, z, s, all](int v) { edit_sample(all && picked.size() > 1 ? picked_zones() : std::vector<Zone>{z}, s, v); };
+        return p;
+    }
+    P easy_p(const EasyParam& e, const Zone& z, bool all)
+    {
+        auto p = std::make_shared<Param>();
+        p->label = e.label;
+        p->min = e.min;
+        p->max = e.max;
+        p->note = e.note != 0;
+        p->show = ed::easy_show(e);
+        p->neutral = e.min < -1 ? 0 : e.min;
+        p->resettable = e.min < -1;
+        p->get = [this, z, e]() -> std::optional<int> { return easy_value(z, e); };
+        if (all) p->mixed = [this, z, e] { if (picked.size() < 2) return false; for (const auto& q : picked_zones()) if (easy_value(q, e) != easy_value(z, e)) return true; return false; };
+        p->set = [this, z, e, all](int v) { edit_easy(all && picked.size() > 1 ? picked_zones() : std::vector<Zone>{z}, e, v); };
+        return p;
+    }
+    P sample_param(const char* label, const Zone& z) override
+    {
+        for (const auto& s : ed::sample_params()) if (juce::String(label) == s.label) return sample_p(s, z, false);
+        return nullptr;
+    }
+    P easy_param(const char* label, const Zone& z) override
+    {
+        for (const auto& e : ed::easy_params()) if (juce::String(label) == e.label) return easy_p(e, z, false);
+        return nullptr;
+    }
+    static void centre(Param& p)                       // a range about a middle that reads as nothing: the arc from there
+    {
+        p.neutral = p.min < 0 && p.max > 0 ? 0 : p.min;
+        p.resettable = p.neutral != p.min;
+        if (p.resettable || p.min > 64 || p.max < 64 || !p.show.text) return;
+        const juce::String t = p.text(64);
+        if (t == "0" || t == "C" || t == "0 dB" || t == "0 cent" || t.contains("=")) { p.neutral = 64; p.resettable = true; }
+    }
+    P prog_p(const juce::String& label, const std::vector<int>& at, int min, int max, ed::Show show)
+    {
+        auto p = std::make_shared<Param>();
+        p->label = label;
+        p->min = min;
+        p->max = max;
+        p->show = std::move(show);
+        centre(*p);
+        p->get = [this, at] { return prog_value(at); };
+        p->set = [this, at, label](int v) { edit_prog(at, label, v); };
+        return p;
+    }
+
+    // ---- the page: modules of controls ----
+    Module* module(const juce::String& title, juce::Colour c, int span = 1)
+    {
+        modules.push_back(std::make_unique<Module>(title, c, span));
+        body.addAndMakeVisible(*modules.back());
+        return modules.back().get();
+    }
+    std::string page_key()
+    {
+        const Page& pg = page_of(page);
+        std::string k = page.toStdString() + "|" + model.prog + "|";
+        if (pg.program) {
+            const auto it = model.pparams.find(model.prog);
+            k += it == model.pparams.end() ? "-" : model.a5000() ? "5" : "4";
+            for (int e = 0; it != model.pparams.end() && e < model.nfx(); e++) k += "," + std::to_string(prog_value({1, 21, e, 4, 0, 0}).value_or(0));
+            const auto p = model.programs.find(model.prog);
+            return k + (p == model.programs.end() ? "" : p->second.name);
+        }
+        k += model.sel.sample + "/" + std::to_string(model.sel.idx) + "/" + (picked.size() > 1 ? "+" : "1") + std::to_string(picked.size());
+        return k + (model.samples.count(model.sel.sample) ? "!" : "?");
+    }
+    void build_page()
+    {
+        const std::string k = page_key();
+        for (auto& b : page_tabs) { b->getProperties().set("on", b->getButtonText() == page); b->repaint(); }
+        for (auto& b : upper_tabs) { b->getProperties().set("on", b->getButtonText() == upper); b->repaint(); }
+        if (k == built) return;
+        built = k;
+        const auto at = vp.getViewPosition();
+        modules.clear();
+        const Page& pg = page_of(page);
+        if (pg.program) build_program(pg.group);
+        else if (const auto z = primary()) build_zone(pg.group, *z);
+        else module(model.programs.empty() ? "Nothing read yet" : "No zone selected", th::DIM, 2)
+                 ->add(std::make_unique<TextLine>(model.programs.empty() ? "Click Read memory at the top right to load the sampler's programs, samples and banks."
+                                                                         : "Click a zone on the map to edit it. Shift-click or drag a rectangle to select several and edit them together.", 36));
+        layout_page();
+        vp.setViewPosition(at);
+        for (auto& b : {&copy, &paste}) b->repaint();
+    }
+    // the parameters named, in this order, into a module; what a page's modules leave out goes into one at its end
+    using Pick = std::function<P(const char*)>;
+    void fill(Module* m, const Pick& pick, std::initializer_list<const char*> labels, juce::Colour c) { for (const char* l : labels) if (const P p = pick(l)) m->add(make_control(p, c)); }
+
+    void build_zone(const juce::String& grp, const Zone& z)
+    {
+        const juce::Colour c = page_colour(grp);
+        std::set<juce::String> used;
+        if (grp == "In this program") {
+            const Pick pick = [&](const char* l) -> P { used.insert(l); for (const auto& e : ed::easy_params()) if (juce::String(l) == e.label) return easy_p(e, z, true); return nullptr; };
+            fill(module("Level and pitch", c), pick, {"Level offset", "Pan offset", "Coarse tune offset", "Fine tune offset", "Velocity sensitivity"}, c);
+            fill(module("Limits", c), pick, {"Key limit low", "Key limit high", "Velocity limit low", "Velocity limit high", "Key shift"}, c);
+            fill(module("Filter and envelope", c), pick, {"Cutoff offset", "Resonance offset", "AEG attack offset", "AEG decay offset", "AEG release offset"}, c);
+            fill(module("Voice", c), pick, {"MIDI channel", "Alternate group"}, c);
+            Module* rest = nullptr;
+            for (const auto& e : ed::easy_params()) if (!used.count(e.label)) { if (!rest) rest = module("More", c); rest->add(make_control(easy_p(e, z, true), c)); }
+            return;
+        }
+        std::map<juce::String, P> ps;
+        std::vector<juce::String> order;
+        for (const auto& s : ed::sample_params()) if (grp == s.group) { ps[s.label] = sample_p(s, z, true); order.push_back(s.label); }
+        const Pick pick = [&](const char* l) -> P { used.insert(l); const auto it = ps.find(l); return it == ps.end() ? nullptr : it->second; };
+        const auto envelope = [&](const char* title, const std::string& n, const juce::String& extra) {
+            Module* m = module(title, c, 2);
+            const auto q = [&](const char* w) { return pick((n + " " + w).c_str()); };
+            const bool amp = n == "AEG";
+            m->add(std::make_unique<EnvGraph>(EnvGraph::Refs{q("attack rate"), q("decay rate"), q("release rate"), amp ? nullptr : q("initial level"), amp ? nullptr : q("attack level"),
+                                                             q("sustain level"), amp ? nullptr : q("release level")}, c));
+            for (const auto& l : order) if (l.startsWith(juce::String(n) + " ") || l == extra) { used.insert(l); m->add(make_control(ps[l], c)); }
+        };
+        if (grp == "Mapping") {
+            Module* nm = module("Sample name", c);
+            auto line = std::make_unique<NameLine>(juce::String(z.sample), 16);
+            line->on_run = [this, from = z.sample](const juce::String& t) { history.clear(); model.rename_sample(from, t.toStdString()); };
+            nm->add(std::move(line));
+            nm->add(std::make_unique<TextLine>("Up to 16 characters. Programs and banks that use the sample follow.", 18));
+            fill(module("Keys", c), pick, {"Key cross-fade", "Key low", "Key high", "Original key"}, c);
+            fill(module("Velocity", c), pick, {"Velocity low", "Velocity high", "Velocity x-fade low", "Velocity x-fade high"}, c);
+            fill(module("Voice", c), pick, {"Mono", "MIDI receive channel", "Alternate group"}, c);
+            Module* arr = module("Arrange the selected zones", c);
+            auto b = std::make_unique<ButtonLine>();
+            const bool several = picked.size() > 1;
+            b->add("One key each", [this] { arrange(10); }, several);
+            b->add("Fill the gaps", [this] { arrange(11); }, several);
+            b->add("Velocity layers", [this] { arrange(12); }, several);
+            b->add("Root from the name", [this] { arrange(15); });
+            arr->add(std::move(b));
+        } else if (grp == "Pitch") {
+            envelope("Pitch envelope", "PEG", {});
+            fill(module("Tuning", c), pick, {"Fixed pitch", "Coarse tune", "Fine tune", "Random pitch", "Sampling rate"}, c);
+            fill(module("Stereo and detune", c), pick, {"Detune", "Dephase", "Expand width"}, c);
+            fill(module("Bend and portamento", c), pick, {"Pitch bend type", "Portamento type", "Pitch bend range", "Portamento rate", "Portamento time"}, c);
+        } else if (grp == "Filter") {
+            Module* f = module("Filter", c);
+            f->add(std::make_unique<FilterGraph>(pick("Filter type"), pick("Cutoff"), pick("Resonance / width"), pick("Cutoff distance"), pick("Filter gain"), c));
+            fill(f, pick, {"Filter type", "Cutoff", "Resonance / width", "Filter gain", "Cutoff distance", "Cutoff velocity", "Resonance velocity"}, c);
+            envelope("Filter envelope", "FEG", {});
+            Module* q = module("EQ", c);
+            q->add(std::make_unique<EqGraph>(pick("EQ type"), pick("EQ frequency"), pick("EQ gain"), pick("EQ width"), c));
+            fill(q, pick, {"EQ type", "EQ frequency", "EQ gain", "EQ width"}, c);
+            Module* s = module("Cutoff over the keyboard", c);
+            s->add(std::make_unique<ScaleGraph>(pick("Key scaling point 1"), pick("Key scaling point 2"), pick("Key scaling level 1"), pick("Key scaling level 2"), c));
+            fill(s, pick, {"Key scaling point 1", "Key scaling level 1", "Key scaling point 2", "Key scaling level 2"}, c);
+        } else if (grp == "Amplitude") {
+            envelope("Amplitude envelope", "AEG", {});
+            fill(module("Level", c), pick, {"Level", "Pan", "Velocity sensitivity", "Velocity low limit", "Velocity offset"}, c);
+            Module* s = module("Level over the keyboard", c);
+            s->add(std::make_unique<ScaleGraph>(pick("Level scaling point 1"), pick("Level scaling point 2"), pick("Level scaling level 1"), pick("Level scaling level 2"), c));
+            fill(s, pick, {"Level scaling point 1", "Level scaling level 1", "Level scaling point 2", "Level scaling level 2"}, c);
+        } else if (grp == "LFO") {
+            Module* m = module("LFO", c);
+            m->add(std::make_unique<LfoGraph>(pick("LFO wave"), pick("LFO speed"), pick("LFO delay"), c));
+            fill(m, pick, {"LFO wave", "LFO key sync", "LFO speed", "LFO delay"}, c);
+            fill(module("Depth", c), pick, {"Pitch phase invert", "Cutoff phase invert", "Pitch depth", "Cutoff depth", "Amplitude depth"}, c);
+        } else if (grp == "Wave") {
+            fill(module("Playback", c), pick, {"Loop mode", "Start", "End", "Loop start", "Loop end", "Loop tempo", "Start velocity"}, c);
+            build_wave_tools(z, c);
+        } else if (grp == "Output") {
+            fill(module("Output 1", c), pick, {"Output 1", "Output 1 level"}, c);
+            fill(module("Output 2", c), pick, {"Output 2", "Output 2 level"}, c);
+        } else if (grp == "Controls") {
+            Module* m = module("Controllers of this sample", c, 99);
+            for (int i = 0; i < 6; i++) {
+                const std::string n = "Control " + std::to_string(i + 1);
+                m->add(std::make_unique<MatrixLine>(i, pick((n + " device").c_str()), pick((n + " function").c_str()), pick((n + " type").c_str()), pick((n + " range").c_str()), c));
+            }
+        }
+        Module* rest = nullptr;
+        for (const auto& l : order) if (!used.count(l)) { if (!rest) rest = module("More", c); rest->add(make_control(ps[l], c)); }
+    }
+    void build_wave_tools(const Zone& z, juce::Colour c)
+    {
+        static int trim_mode = 3, tempo = 0, variation = 0, remix_slices = 0, slice_mode = 0, none = 0;
+        if (!z.bank.empty()) { module("Tools", c)->add(std::make_unique<TextLine>("This sample plays through the bank " + juce::String(z.bank) + ". Add the sample itself to a program to trim, remix or slice it.", 50)); return; }
+        juce::StringArray tempos{"Find the tempo"};
+        for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
+        Module* t = module("Auto trim and loop", c);
+        auto tl = std::make_unique<ToolLine>(juce::StringArray{"Trim the silence only", "Loop the whole (phrases)", "Find a sustain loop (tones)", "Loop whole bars (beats)"}, trim_mode, tempos, tempo, "Trim and loop");
+        tl->on_run = [this, z](int mode, int bpm) { model.auto_trim_loop(z, mode, bpm > 0 ? 59 + bpm : 0); };
+        t->add(std::move(tl));
+        t->add(std::make_unique<TextLine>("Sets the start, end and loop, and makes a program with the sample. The tempo is for bars.", 34));
+        Module* s = module("Slice to keys", c);
+        auto sl = std::make_unique<ToolLine>(juce::StringArray{"At the hits", "4 slices", "8 slices", "16 slices", "32 slices", "64 slices"}, slice_mode, juce::StringArray{}, none, "Slice");
+        sl->on_run = [this, z](int mode, int) { model.slice_to_keys(z, mode ? 2 << mode : 0, 36); };
+        s->add(std::move(sl));
+        s->add(std::make_unique<TextLine>("Each slice becomes a sample on its own key from C1 up, in a new program. This sample stays as it is.", 34));
+        Module* r = module("Loop remix", c);
+        auto rl = std::make_unique<ToolLine>(juce::StringArray{"Normal 1", "Normal 2", "Reverse 1", "Reverse 2", "Break", "LoFi", "Pitch", "Gate"}, variation, juce::StringArray{"8 slices", "16 slices"}, remix_slices, "Remix");
+        rl->on_run = [this, z](int var, int n) { history.clear(); model.loop_remix(z, var, n == 1 ? 16 : 8); };
+        r->add(std::move(rl));
+        r->add(std::make_unique<TextLine>("Shuffles the loop into a new sample that takes this one's place in the program.", 34));
+    }
+    void build_program(const juce::String& grp)
+    {
+        const juce::Colour c = th::PROGRAM;
+        const auto pit = model.programs.find(model.prog);
+        if (pit == model.programs.end()) { module("Nothing read yet", th::DIM, 2)->add(std::make_unique<TextLine>("Click Read memory at the top right to load the sampler's programs, samples and banks.", 36)); return; }
+        if (model.pparams.find(model.prog) == model.pparams.end()) {
+            module("Reading the program's settings" + ELLIPSIS, th::DIM, 2);
             model.read_program_params(model.prog);
             return;
         }
-        const auto& pp = it->second;
         const bool a5 = model.a5000();
-        std::vector<int> fx_types;
-        for (int e = 0; e < model.nfx(); e++) { auto f = pp.v.find(EditorModel::pkey({1, 21, e, 4, 0, 0})); fx_types.push_back(f != pp.v.end() ? f->second : 0); }
-        const std::string pn = model.prog;
-        auto value = [&](const std::vector<int>& P) -> std::optional<int> { auto f = pp.v.find(EditorModel::pkey(P)); if (f == pp.v.end()) return {}; return f->second; };
-        if (tab == "Effects") {
+        std::vector<int> types;
+        for (int e = 0; e < model.nfx(); e++) types.push_back(prog_value({1, 21, e, 4, 0, 0}).value_or(0));
+        std::map<juce::String, P> ps;
+        std::vector<std::pair<juce::String, P>> order;
+        std::set<juce::String> used;
+        for (const auto& q : ed::prog_params()) {
+            if (q.a5000 && !a5) continue;
+            const P p = prog_p(q.label, {1, q.p2, q.p3, q.p4, 0, 0}, q.min, q.pfunc ? (a5 ? 128 : 71) : q.max, ed::prog_show(q, types));
+            ps[q.label] = p;
+            if (grp == q.tab) order.push_back({q.label, p});
+        }
+        const Pick pick = [&](const char* l) -> P { used.insert(l); const auto it = ps.find(l); return it == ps.end() ? nullptr : it->second; };
+        if (grp == "Program") {
+            Module* nm = module("Program name", c);
+            auto line = std::make_unique<NameLine>(juce::String(pit->second.name), 8);
+            line->on_run = [this, pn = model.prog](const juce::String& t) { model.rename_program(pn, t.toStdString()); };
+            nm->add(std::move(line));
+            nm->add(std::make_unique<TextLine>("Up to 8 characters.", 18));
+            fill(module("Level and pitch", c), pick, {"Program level", "Transpose", "S/H speed"}, c);
+            fill(module("Portamento", c), pick, {"Portamento type", "Portamento rate", "Portamento time"}, c);
+            used.insert("Effect 1-3 connection");
+            used.insert("Effect 4-6 connection");      // (on the Effects page)
+        } else if (grp == "Effects") {
+            for (int i = 0; i < (a5 ? 2 : 1); i++) {
+                const P conn = pick(i ? "Effect 4-6 connection" : "Effect 1-3 connection");
+                if (!conn) continue;
+                Module* m = module(i ? "Connection of effects 4 to 6" : "Connection of effects 1 to 3", c, a5 ? 1 : 99);
+                m->add(std::make_unique<RouteView>(conn, i ? 4 : 1, c));
+                m->add(std::make_unique<Choice>(conn));
+            }
             for (int e = 0; e < model.nfx(); e++) {
-                auto on = value({1, 21, e, 0, 0, 0});
-                auto head = std::make_unique<FxHead>(e, fx_types[size_t(e)], on.value_or(0) != 0);
-                auto* hp = head.get();
-                head->box.onChange = [this, pn, e, hp] { model.set_fx_type(pn, e, hp->box.getSelectedId() - 1); };
-                head->getProperties().set("full", true);
-                head->getProperties().set("fxbox", true);
-                add_row(std::move(head));
-                for (const auto& c : ed::fx_common()) {
-                    const std::vector<int> P = {1, 21, e, c.p4, 0, 0};
-                    auto row = std::make_unique<ParamRow>(c.label, value(P), c.min, c.max, false, ed::fx_common_show(c), false);
-                    row->on_set = [this, pn, P, p4 = c.p4, hp](int nv) { model.set_prog_param(pn, P, nv, 1); if (p4 == 0) hp->set_on(nv != 0); };
-                    add_row(std::move(row));
+                const FxTypeDef& t = ed::fx_type(types[size_t(e)]);
+                Module* m = module("FX " + juce::String(e + 1) + "   " + t.name, c);
+                m->add(std::make_unique<FxType>([this, e] { return prog_value({1, 21, e, 4, 0, 0}).value_or(0); }, [this, e](int type) { edit_fx_type(e, type); }));
+                for (const auto& q : ed::fx_common()) {
+                    const P p = prog_p(q.label, {1, 21, e, q.p4, 0, 0}, q.min, q.max, ed::fx_common_show(q));
+                    if (q.p4 == 0) m->set_power(p); else m->add(make_control(p, th::DIM));
                 }
-                const FxTypeDef& t = ed::fx_type(fx_types[size_t(e)]);
                 for (int k = 0; k < t.count; k++) {
                     const auto& q = ed::fx_param(t, k);
-                    std::optional<int> v;
-                    if (e < int(pp.fx.size()) && k < int(pp.fx[size_t(e)].size()) && pp.fx_have[size_t(e)][size_t(k)]) v = pp.fx[size_t(e)][size_t(k)];
-                    auto row = std::make_unique<ParamRow>(q.name, v, q.min, q.max, false, ed::fx_show(q.name, q.min, q.max), false);
-                    row->on_set = [this, pn, e, k](int nv) { model.set_fx_param(pn, e, k, nv); };
-                    add_row(std::move(row));
+                    auto p = std::make_shared<Param>();
+                    p->label = q.name;
+                    p->min = q.min;
+                    p->max = q.max;
+                    p->show = ed::fx_show(q.name, q.min, q.max);
+                    centre(*p);
+                    p->get = [this, e, k] { return fx_value(e, k); };
+                    p->set = [this, e, k, label = p->label](int v) { edit_fx(e, k, label, v); };
+                    m->add(make_control(p, c));
                 }
             }
-            return;
+        } else if (grp == "Program LFO") {
+            Module* m = module("Program LFO", c, 2);
+            m->add(std::make_unique<LfoGraph>(pick("LFO wave"), pick("LFO tempo"), nullptr, c));
+            fill(m, pick, {"LFO wave", "LFO initial phase", "LFO sync", "LFO tempo", "LFO cycle", "LFO reset MIDI channel", "LFO reset note"}, c);
+            Module* s = module("Step wave", c, 2);
+            std::vector<P> steps;
+            for (int i = 1; i <= 16; i++) if (const P p = pick(("Step " + std::to_string(i)).c_str())) steps.push_back(p);
+            s->add(std::make_unique<StepBars>(steps, c));
+            fill(s, pick, {"Step wave: total steps", "Step wave: slope"}, c);
+        } else if (grp == "Program controls") {
+            Module* m = module("Controllers of this program", c, 3);
+            for (int i = 0; i < 4; i++) {
+                const std::string n = "Control " + std::to_string(i + 1);
+                m->add(std::make_unique<MatrixLine>(i, pick((n + " device").c_str()), pick((n + " function").c_str()), pick((n + " type").c_str()), pick((n + " range").c_str()), c));
+            }
+        } else if (grp == "AD input") {
+            fill(module("Input", c), pick, {"AD input", "Source"}, c);
+            fill(module("Left", c), pick, {"L output 1", "L output 2", "L pan", "L output 1 level", "L output 2 level"}, c);
+            fill(module("Right", c), pick, {"R output 1", "R output 2", "R pan", "R output 1 level", "R output 2 level"}, c);
+        } else if (grp == "MIDI") {
+            Module* m = module("Per MIDI channel", c, 3);
+            std::vector<P> cells;
+            for (int row = 1; row <= 2; row++)
+                for (const auto& q : ed::prog_params()) if (grp == q.tab && q.p2 == row && !(q.a5000 && !a5)) { cells.push_back(ps[q.label]); used.insert(q.label); }
+            m->add(std::make_unique<ToggleGrid>(cells, juce::StringArray{"Program resets controllers", "Note-on toggles notes"}, c));
         }
-        if (tab == "Program") {
-            auto nm = std::make_unique<NameRow>("Program name (up to 8 characters)", juce::String(pit->second.name), 8, "Rename program");
-            nm->on_run = [this, pn](const juce::String& t) { model.rename_program(pn, t.toStdString()); };
-            add_row(std::move(nm));
-        }
-        if (tab == "MIDI") {
-            auto n = std::make_unique<TextRow>("Per MIDI channel: whether the program resets controllers, and whether note-ons toggle notes on and off.", false);
-            n->getProperties().set("full", true);
-            add_row(std::move(n));
-        }
-        for (const auto& q : ed::prog_params()) {
-            if (tab != q.tab || (q.a5000 && !a5)) continue;
-            const std::vector<int> P = {1, q.p2, q.p3, q.p4, 0, 0};
-            const int max = q.pfunc ? (a5 ? 128 : 71) : q.max;
-            auto row = std::make_unique<ParamRow>(q.label, value(P), q.min, max, false, ed::prog_show(q, fx_types), false);
-            row->on_set = [this, pn, P](int nv) { model.set_prog_param(pn, P, nv, 1); };
-            add_row(std::move(row));
-        }
+        Module* rest = nullptr;
+        for (const auto& [l, p] : order) if (!used.count(l)) { if (!rest) rest = module("More", c); rest->add(make_control(p, c)); }
     }
 
-    // ---- layout (logical pixels; the page's editor at most 1600 wide, centred) ----
+    // ---- what can be done to the selected zones ----
+    void select(std::set<ZoneKey> k, const ZoneKey& prim) override
+    {
+        {
+            std::lock_guard<std::recursive_mutex> l(model.m);
+            picked = std::move(k);
+            model.sel = {prim.first, prim.second};
+            refresh_values();
+            build_page();
+        }
+        map.repaint();
+    }
+    void select_all()
+    {
+        std::set<ZoneKey> k;
+        for (const auto& z : model.zones(model.prog)) k.insert(key_of(z));
+        if (!k.empty()) select(k, model.sel.sample.empty() ? *k.begin() : ZoneKey{model.sel.sample, model.sel.idx});
+    }
+    void arrange(int how)
+    {
+        auto zs = picked_zones();
+        if (zs.empty()) return;
+        if (how == 10 || how == 12) std::stable_sort(zs.begin(), zs.end(), [](const Zone& a, const Zone& b) { return a.sample < b.sample; });
+        std::vector<Range> r;
+        for (const auto& z : zs) r.push_back({z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh, z.orig});
+        int low = 127, named = 0;
+        for (const auto& x : r) low = std::min(low, x.kl);
+        if (how == 10) edtools::chromatic(r, low ? low : 36);
+        if (how == 11) edtools::fill_gaps(r);
+        if (how == 12) edtools::velocity_layers(r);
+        if (how == 13) for (auto& x : r) { x.kl = 0; x.kh = 127; }
+        if (how == 14) for (auto& x : r) { x.vl = 0; x.vh = 127; }
+        if (how == 15) for (size_t i = 0; i < r.size(); i++) if (const auto n = edtools::note_from_name(zs[i].sample)) { r[i].orig = *n; named++; }
+        if (how == 15 && !named) { say("No note in the names of the selected samples (as in PIANO C3)."); return; }
+        std::vector<std::pair<Zone, Range>> to;
+        for (size_t i = 0; i < zs.size(); i++) to.push_back({zs[i], r[i]});
+        static const std::map<int, const char*> t = {{10, "One key each"}, {11, "Fill the gaps"}, {12, "Velocity layers"}, {13, "Whole keyboard"}, {14, "Whole velocity range"}, {15, "Root from the name"}};
+        as_one(t.at(how), [&] { set_ranges(to, t.at(how)); });
+    }
+    void nudge(int dk, int dv)
+    {
+        const auto zs = picked_zones();
+        std::vector<Range> r;
+        for (const auto& z : zs) r.push_back({z.raw.kl, z.raw.kh, z.raw.vl, z.raw.vh, z.orig});
+        dk = edtools::clamp_shift(r, dk);
+        dv = edtools::clamp_vel_shift(r, dv);
+        if (zs.empty() || (!dk && !dv)) return;
+        std::vector<std::pair<Zone, Range>> to;
+        for (size_t i = 0; i < zs.size(); i++) to.push_back({zs[i], {r[i].kl + dk, r[i].kh + dk, r[i].vl + dv, r[i].vh + dv, std::clamp(r[i].orig + dk, 0, 127)}});
+        as_one("Move zones", [&] { set_ranges(to, "Move zones"); });
+    }
+    void remove_selected()
+    {
+        const std::string pn = model.prog;
+        std::vector<EditorModel::Entry> gone;
+        {
+            std::lock_guard<std::recursive_mutex> l(model.m);
+            std::set<int> idx;
+            for (const auto& z : picked_zones()) idx.insert(z.idx);
+            for (int i : idx) gone.push_back(model.programs[pn].entries[size_t(i)]);
+            picked.clear();
+            model.sel = {};
+        }
+        if (gone.empty()) return;
+        const auto redo_fn = [this, pn, gone] { for (const auto& e : gone) model.link(pn, e.name, e.type, false); };
+        as_one(gone.size() == 1 ? "Remove " + juce::String(gone[0].name) : "Remove " + juce::String(int(gone.size())) + " entries",
+               [&] { record("", "", [this, pn, gone] { for (const auto& e : gone) model.relink(pn, e); }, redo_fn); });
+        redo_fn();
+        refresh();
+    }
+    void zone_menu(int key) override
+    {
+        const int n = int(picked.size());
+        const auto z = primary();
+        juce::PopupMenu m;
+        if (n) {
+            m.addSectionHeader(n == 1 && z ? juce::String(z->sample) : juce::String(n) + " zones");
+            m.addItem(1, "Play the root key");
+            m.addSeparator();
+            m.addItem(10, "One key each", n > 1);
+            m.addItem(11, "Fill the gaps between roots", n > 1);
+            m.addItem(12, "Stack as velocity layers", n > 1);
+            m.addItem(13, "Whole keyboard");
+            m.addItem(14, "Whole velocity range");
+            m.addItem(15, "Root from the sample's name");
+            m.addSeparator();
+            m.addItem(20, "Edit the waveform");
+            m.addSeparator();
+            m.addItem(2, z && !z->bank.empty() ? "Remove the bank from the program" : "Remove from the program");
+        } else {
+            m.addItem(3, "Select all zones", !map.zones().empty());
+            m.addItem(4, "Import files" + ELLIPSIS, !model.programs.empty());
+        }
+        m.showMenuAsync(juce::PopupMenu::Options(), [this, key, alive = juce::Component::SafePointer<EditorView>(&view)](int r) {
+            if (!alive || !r) return;
+            if (r == 1) audition(-1);
+            else if (r == 2) remove_selected();
+            else if (r == 3) select_all();
+            else if (r == 4) browser.import.triggerClick();
+            else if (r == 20) set_upper("Waveform");
+            else arrange(r);
+        });
+        juce::ignoreUnused(key);
+    }
+    // The sampler plays the program chosen on its panel (or by the host): the one shown here is chosen when it is opened, or when it is
+    // first played from here.
+    std::string cued;
+    void cue()
+    {
+        if (cued == model.prog || model.prog.empty() || model.programs.empty()) return;
+        cued = model.prog;
+        proc.play_program(juce::String(cued).getIntValue() - 1);
+    }
+    void play(int key, bool on, int velocity) override { if (on) cue(); proc.play_note(key, on, velocity); }
+    void audition(int key) override
+    {
+        const auto z = primary();
+        if (key < 0) key = z ? z->orig : 60;
+        if (z) key = std::clamp(key, z->k0, std::max(z->k0, z->k1));
+        if (sounding) play(sounding->first, false, 0);
+        play(key, true, z ? std::clamp(100, z->v0, std::max(z->v0, z->v1)) : 100);
+        sounding = {key, juce::Time::currentTimeMillis() + 900};
+    }
+    void add_objects(int type, const juce::StringArray& names) override
+    {
+        const std::string pn = model.prog;
+        if (model.programs.empty()) { say("Read the sampler's memory first."); return; }
+        std::vector<std::pair<std::string, int>> in;
+        std::set<std::string> banks_done;              // a sample that belongs to a bank goes in as its bank (once)
+        for (const auto& n : names) {
+            const std::string b = type == 16 ? model.bank_of_sample(n.toStdString()) : std::string();
+            const std::string what = b.empty() ? n.toStdString() : b;
+            const int t = b.empty() ? type : 17;
+            if (!b.empty() && !banks_done.insert(b).second) continue;
+            if (model.in_program(pn, what, t)) { say(juce::String(what) + " is in this program already."); continue; }
+            model.link(pn, what, t, true, b.empty() ? "" : "Added the bank " + b + ": " + n.toStdString() + " belongs to it, and the sampler links the bank.");
+            in.push_back({what, t});
+        }
+        if (in.empty()) return;
+        as_one("Add " + (in.size() == 1 ? juce::String(in[0].first) : juce::String(int(in.size())) + " entries"), [&] {
+            record("", "", [this, pn, in] { for (const auto& [n, t] : in) model.link(pn, n, t, false); }, [this, pn, in] { for (const auto& [n, t] : in) model.link(pn, n, t, true); });
+        });
+    }
+    void import(const juce::StringArray& files, int key) override
+    {
+        if (model.programs.empty()) { say("Read the sampler's memory first."); return; }
+        std::vector<juce::File> f;
+        for (const auto& x : files) if (MapView::audio_file(x)) f.push_back(juce::File(x));
+        if (f.empty()) { say("Only WAV and AIFF files can be imported."); return; }
+        model.import_files(f, model.prog, key);
+    }
+    void copy_page()
+    {
+        const auto z = primary();
+        if (!z) return;
+        clip.group = page_of(page).group;
+        clip.v.clear();
+        const auto& sp = ed::sample_params();
+        for (size_t i = 0; i < sp.size(); i++) if (clip.group == sp[i].group) clip.v.push_back({int(i), zone_value(*z, sp[i])});
+        say("Copied the " + page + " page of " + juce::String(z->sample) + ".");
+        refresh_values();
+    }
+    void paste_page()
+    {
+        if (clip.group != page_of(page).group) return;
+        const auto zs = picked_zones();
+        as_one("Paste the " + page + " page", [&] {
+            for (const auto& [i, v] : clip.v) {
+                const auto& p = ed::sample_params()[size_t(i)];
+                if (std::any_of(zs.begin(), zs.end(), [&, val = v](const Zone& z) { return zone_value(z, p) != val; })) edit_sample(zs, p, v);
+            }
+        });
+        say("Pasted onto " + juce::String(int(zs.size())) + (zs.size() == 1 ? " zone." : " zones."));
+    }
+
+    // ---- hints, meters, the notes sounding ----
+    void hint(const juce::String& t) override { if (t != hint_text) { hint_text = t; view.repaint(r_status); } }
+    void axis_changed() override { map.repaint(); keys.repaint(); }
+    void mouseEnter(const juce::MouseEvent& e) override
+    {
+        for (auto* c = e.eventComponent; c && c != &body; c = c->getParentComponent())
+            if (auto* k = dynamic_cast<Control*>(c); k && k->param()) {
+                hint(k->param()->bank ? k->param()->label + ": the bank's value, it changes for every sample in the bank"
+                                      : k->param()->label + (k->knob() ? ": drag up or down, shift for fine steps, double-click to type" : juce::String()));
+                return;
+            }
+        if (dynamic_cast<EnvGraph*>(e.eventComponent)) hint("Drag the points: across for the rate, up for the level");
+        else if (dynamic_cast<FilterGraph*>(e.eventComponent)) hint("Drag: across for the cutoff, up for the resonance");
+        else hint({});
+    }
+    void mouseExit(const juce::MouseEvent&) override { hint({}); }
+    void timerCallback() override
+    {
+        std::array<uint32_t, 4> now{};
+        for (int k = 0; k < 128; k++) if (proc.note_held(k)) now[size_t(k >> 5)] |= 1u << (k & 31);
+        if (now != notes_seen) { notes_seen = now; keys.repaint(); if (map.isVisible()) map.repaint(); }
+        if (sounding && juce::Time::currentTimeMillis() > sounding->second) { play(sounding->first, false, 0); sounding.reset(); }
+        bool moved = false;
+        for (int c = 0; c < 2; c++) {
+            const float v = std::max(proc.take_peak(c), level[c] * 0.86f), to = v < 0.0005f ? 0 : v;
+            moved = moved || to != level[c];
+            level[c] = to;
+        }
+        if (moved) view.repaint(r_meter);
+        if (busy && ++pulse % 12 == 0) view.repaint(r_status);
+    }
+
+    // ---- layout ----
     void layout()
     {
-        const int W = std::max(600, vp.getWidth() - vp.getScrollBarThickness());
-        w0 = std::min(W, MAX_W) - 2 * PAD_X;
-        x0 = (W - std::min(W, MAX_W)) / 2 + PAD_X;
-        int y = 6 + PAD_T;
-        r_header = {x0, y, w0, 40};
-        read.setBounds(x0 + w0 - 140, y + 4, 140, 34);
-        size_box.setBounds(x0 + w0 - 140 - 12 - 130, y + 4, 130, 34);
-        r_status = {x0 + 420, y, w0 - 420 - 150 - 142, 42};
-        y += 40 + 10;
-        // the library
-        const int top = y;
-        auto list_h = [](const LibList& l) { return 2 + std::max(48, std::min(260, int(l.items.size()) * LibList::RH)); };
-        r_lib_s = {x0, y, LIB_W, 28};
-        y += 32;
-        samples.setSize(LIB_W - 8, 2 + std::max(48, int(samples.items.size()) * LibList::RH));
-        samples_vp.setBounds(x0, y, LIB_W, list_h(samples));
-        y += list_h(samples) + 12;
-        r_lib_b = {x0, y, LIB_W, 28};
-        y += 32;
-        banks.setSize(LIB_W - 8, 2 + std::max(48, int(banks.items.size()) * LibList::RH));
-        banks_vp.setBounds(x0, y, LIB_W, list_h(banks));
-        y += list_h(banks) + 8;
-        r_hint = {x0, y, LIB_W, 60};
-        const int lib_bottom = y + 60;
-        // the main column
-        const int mx = x0 + LIB_W + GAP, mw = w0 - LIB_W - GAP;
-        y = top;
-        r_prog = {mx, y, mw, 36};
-        prog_box.setBounds(mx + 104, y + 2, std::min(300, mw - 104), 32);
-        y += 36 + 6;
-        map.setBounds(mx, y, mw, MAP_H);
-        y += MAP_H;
-        keys.setBounds(mx, y - 2, mw, KEYS_H + 2);
-        y += KEYS_H;
-        r_axis = {mx, y + 4, mw, 16};
-        y += 22 + 8;
-        r_zone = {mx, y, mw, 34};
-        if (remove.isVisible()) {
-            const int nw = (display(24)).getStringWidth(zone_name.toUpperCase()) + 16;
-            const int tw = (body(14)).getStringWidth(zone_text) + 16;
-            const int bw = remove.getButtonText().length() > 22 ? 230 : 190;
-            remove.setBounds(std::min(mx + nw + tw, mx + mw - bw), y + 2, bw, 32);
+        auto r = view.getLocalBounds();
+        r_top = r.removeFromTop(50);
+        r_status = r.removeFromBottom(24);
+        browser.setBounds(r.removeFromLeft(232));
+        {
+            auto t = r_top.reduced(10, 10);
+            t.removeFromLeft(190);                     // the name
+            prev.setBounds(t.removeFromLeft(28)); t.removeFromLeft(4);
+            prog_box.setBounds(t.removeFromLeft(200)); t.removeFromLeft(4);
+            next.setBounds(t.removeFromLeft(28)); t.removeFromLeft(16);
+            undo_b.setBounds(t.removeFromLeft(58)); t.removeFromLeft(4);
+            redo_b.setBounds(t.removeFromLeft(58));
+            read.setBounds(t.removeFromRight(120)); t.removeFromRight(8);
+            size_box.setBounds(t.removeFromRight(100)); t.removeFromRight(14);
+            r_meter = t.removeFromRight(std::min(120, std::max(0, t.getWidth() - 10)));
         }
-        y += 34 + 14;
-        // tabs: Sample [groups], Whole program [groups]
-        r_tabs = {mx, y, mw, 0};
-        tab_groups.clear();
-        int tx = mx, ty = y;
-        const int th = 36;
-        size_t bi = 0;
-        auto group = [&](const char* title, int n, bool p) {
-            const int gw = (display(15)).getStringWidth(juce::String(title).toUpperCase()) + (p ? 22 : 12);
-            if (tx + gw > mx + mw) { tx = mx; ty += th; }
-            tab_groups.push_back({{tx, ty, gw, th}, title});
-            tx += gw;
-            for (int i = 0; i < n; i++, bi++) {
-                auto& b = *tab_buttons[bi];
-                const int bw = (body(14, true)).getStringWidth(b.getButtonText()) + 32;
-                if (tx + bw > mx + mw) { tx = mx; ty += th; }
-                b.setBounds(tx, ty, bw, th);
-                tx += bw;
-            }
-        };
-        group("Sample", int(std::size(GROUPS)), false);
-        tx = mx; ty += th;
-        group("Whole program", int(std::size(PTABS)), true);
-        ty += th;
-        r_tabs = {mx, y, mw, ty - y};
-        y = ty + 10;
-        // the parameters: a grid of rows, columns at least 230 wide
-        const int cols = std::max(1, (mw + GAP) / (COL_MIN + GAP)), cw = (mw - GAP * (cols - 1)) / cols;
-        int py = 0, col = 0, row_h = 0;
-        auto end_row = [&] { if (col) { py += row_h + 2; col = 0; row_h = 0; } };
-        for (auto& c : rows) {
-            const bool full = c->getProperties()["full"] || dynamic_cast<TextRow*>(c.get());
-            if (full) {
-                end_row();
-                if (c->getProperties()["fxbox"]) py += py ? 24 : 0;
-                const int h = c->getProperties().contains("h") ? int(c->getProperties()["h"])
-                            : dynamic_cast<FxHead*>(c.get()) ? 46 : dynamic_cast<TextRow*>(c.get()) && static_cast<TextRow*>(c.get())->empty_ ? 120 : 26;
-                c->setBounds(0, py, mw, h);
-                py += h + 4;
-                continue;
-            }
-            auto* pr = static_cast<ParamRow*>(c.get());
-            const int h = pr->preferred_height();
-            c->setBounds(col * (cw + GAP), py, cw, h);
-            row_h = std::max(row_h, h);
-            if (++col == cols) end_row();
+        const int up = std::clamp(view.getHeight() * proc.ed_split.load() / 100, 230, std::max(230, view.getHeight() - 230)) - r_top.getBottom();
+        auto u = r.removeFromTop(up);
+        r_utabs = u.removeFromTop(36);
+        auto ut = r_utabs.reduced(8, 0);
+        for (auto& b : upper_tabs) b->setBounds(ut.removeFromLeft(92));
+        auto tools = r_utabs.reduced(8, 5);
+        zoom_zones.setBounds(tools.removeFromRight(84)); tools.removeFromRight(6);
+        fit.setBounds(tools.removeFromRight(76));
+        const bool m = upper == "Keymap", t = upper == "Zones", w = upper == "Waveform";
+        fit.setVisible(!t);
+        zoom_zones.setVisible(!t);
+        r_zone = r_utabs.withTrimmedLeft(300).withTrimmedRight(t ? 10 : 184);
+        keys.setBounds(u.removeFromBottom(64));
+        u.removeFromBottom(1);
+        map.setBounds(u);
+        table.setBounds(u);
+        wave.setBounds(u);
+        map.setVisible(m);
+        table.setVisible(t);
+        wave.setVisible(w);
+        split.setBounds(r.removeFromTop(9));
+        // the tabs' widths by their names; the program's pages on a second line when they do not fit
+        const juce::Font f = th::ui(13, true);
+        int need = 24 + 176 + 16;
+        for (auto& b : page_tabs) need += f.getStringWidth(b->getButtonText()) + 16;
+        const bool two = need > r.getWidth();
+        r_ptabs = r.removeFromTop(two ? 62 : 34);
+        int x = r_ptabs.getX() + 8, y = r_ptabs.getY();
+        for (size_t i = 0; i < page_tabs.size(); i++) {
+            if (i && PAGES[i].program != PAGES[i - 1].program) { if (two) { x = r_ptabs.getX() + 8; y += 31; } else x += 24; }
+            const int bw = f.getStringWidth(page_tabs[i]->getButtonText()) + (two ? 20 : 16);
+            page_tabs[i]->setBounds(x, y, bw, two ? 31 : 34);
+            x += bw;
         }
-        end_row();
-        params.setBounds(mx, y, mw, py + 8);
-        const int main_bottom = y + py + 8;
-        content.setSize(W, std::max(lib_bottom, main_bottom) + 12);
+        auto cp = r_ptabs.withHeight(34).reduced(8, 4);
+        paste.setBounds(cp.removeFromRight(82)); cp.removeFromRight(4);
+        copy.setBounds(cp.removeFromRight(82));
+        vp.setBounds(r);
+        layout_page();
+        view.repaint();
+    }
+    void layout_page()
+    {
+        constexpr int G = 10, COL = 366;
+        const int W = std::max(300, vp.getWidth() - vp.getScrollBarThickness());
+        const int cols = std::max(1, (W - G) / (COL + G)), cw = (W - G) / cols - G;
+        std::vector<int> bottom(size_t(cols), G);
+        std::vector<Module*> todo;
+        for (auto& m : modules) todo.push_back(m.get());
+        while (!todo.empty()) {
+            int best = 0, by = 1 << 30, hole = 0, span = 1;
+            const auto place = [&](const Module* m) {
+                span = std::clamp(m->span, 1, cols);
+                by = 1 << 30;
+                for (int c = 0; c + span <= cols; c++) {
+                    const auto [lo, hi] = std::minmax_element(bottom.begin() + c, bottom.begin() + c + span);
+                    if (*hi < by) { by = *hi; best = c; hole = *hi - *lo; }
+                }
+            };
+            auto it = todo.begin();
+            place(*it);
+            if (hole > 100)                            // a wide one that would leave a hole: a narrow one from further down fills it
+                if (const auto n = std::find_if(it, todo.end(), [](const Module* m) { return m->span == 1; }); n != todo.end()) { it = n; place(*it); }
+            Module* m = *it;
+            todo.erase(it);
+            const int h = m->layout(span * cw + (span - 1) * G);
+            m->setTopLeftPosition(G + best * (cw + G), by);
+            std::fill(bottom.begin() + best, bottom.begin() + best + span, by + h + G);
+        }
+        body.setSize(W, *std::max_element(bottom.begin(), bottom.end()));
     }
 
-    void paint_content(juce::Graphics& g)
+    void paint(juce::Graphics& g)
     {
-        g.fillAll(PAPER);
-        g.setColour(INK);
-        g.fillRect(x0 - PAD_X, 0, w0 + 2 * PAD_X, 6);
-        // header: the three marks and the title
-        const int hy = r_header.getY();
-        g.setColour(RED);
-        g.fillEllipse(float(x0), float(hy + 13), 14, 14);
-        g.setColour(BLUE);
-        g.fillRect(x0 + 19, hy + 13, 14, 14);
-        juce::Path tri;
-        tri.addTriangle(float(x0 + 38), float(hy + 27), float(x0 + 54), float(hy + 27), float(x0 + 46), float(hy + 13));
-        g.setColour(YELLOW);
-        g.fillPath(tri);
-        g.setColour(INK);
-        g.setFont(display(34));
-        g.drawText("PROGRAMS AND SAMPLES", x0 + 68, hy, 420, 40, juce::Justification::centredLeft);
-        // status
-        g.setFont(body(14));
-        const auto sr = r_status;
+        g.fillAll(th::BG);
+        g.setColour(th::BAR);
+        g.fillRect(r_top);
+        g.fillRect(r_utabs);
+        g.fillRect(r_ptabs);
+        g.fillRect(r_status);
+        g.setColour(th::TEXT);
+        g.setFont(th::ui(17, true));
+        g.drawText("A-Series", 14, 0, 80, r_top.getHeight(), juce::Justification::centredLeft);
+        g.setColour(th::DIM);
+        g.setFont(th::ui(12.5f));
+        g.drawText(proc.is_a5000() ? "A5005 editor" : "A4004 editor", 92, 1, 100, r_top.getHeight(), juce::Justification::centredLeft);
+        // the output's level, -48 dB to full
+        for (int c = 0; c < 2; c++) {
+            const auto r = r_meter.toFloat().withHeight(5).translated(0, float(r_meter.getHeight()) / 2 - 7 + 9 * float(c));
+            const float db = level[c] > 0 ? 20 * std::log10(level[c]) : -100.0f, w = std::clamp((db + 48) / 48, 0.0f, 1.0f);
+            g.setColour(th::RAISED);
+            g.fillRoundedRectangle(r, 2);
+            g.setColour(db > -0.5f ? th::WARN : th::AMP);
+            g.fillRoundedRectangle(r.withWidth(r.getWidth() * w), 2);
+        }
+        // the zone shown below
+        g.setFont(th::ui(12.5f));
+        if (!model.sel.sample.empty())
+            if (const auto z = primary()) {
+                const juce::String t = (picked.size() > 1 ? juce::String(int(picked.size())) + " zones selected, showing " : juce::String()) + juce::String(z->sample) +
+                                       (z->bank.empty() ? juce::String() : " in bank " + juce::String(z->bank)) + "   " + ed::note_name(z->k0) + juce::String::fromUTF8("–") + ed::note_name(z->k1) +
+                                       "   root " + ed::note_name(z->orig);
+                g.setColour(z->bank.empty() ? th::DIM : th::BANK);
+                g.drawFittedText(t, r_zone, juce::Justification::centredRight, 1, 0.85f);
+            }
+        // the page tabs' two groups, a rule between them
+        for (size_t i = 1; i < page_tabs.size(); i++)
+            if (PAGES[i].program != PAGES[i - 1].program && page_tabs[i]->getY() == page_tabs[i - 1]->getY()) {
+                const int x = (page_tabs[i - 1]->getRight() + page_tabs[i]->getX()) / 2;
+                g.setColour(th::LINE);
+                g.fillRect(x, r_ptabs.getY() + 8, 1, r_ptabs.getHeight() - 16);
+            }
+        g.setFont(th::ui(12));
+        auto s = r_status.reduced(12, 0);
         if (busy) {
-            g.setColour(RED.withAlpha(pulse % 2 ? 0.25f : 1.0f));
-            const int tw = (body(14)).getStringWidth(status_text);
-            g.fillEllipse(float(sr.getRight() - tw - 18), float(sr.getCentreY() - 4), 9, 9);
+            g.setColour(th::BANK.withAlpha(pulse / 12 % 2 ? 0.4f : 1.0f));
+            g.fillEllipse(float(s.getX()), float(s.getCentreY()) - 4, 8, 8);
+            s.removeFromLeft(16);
         }
-        g.setColour(MUTE);
-        g.drawFittedText(status_text, sr.withTrimmedRight(4), juce::Justification::centredRight, 2);
-        // the library's headings and hint
-        auto h3 = [&](juce::Rectangle<int> r, const char* t, juce::Colour c) {
-            g.setColour(c);
-            g.fillRect(r.getX(), r.getCentreY() - 5, 10, 10);
-            g.setColour(INK);
-            g.setFont(display(20));
-            g.drawText(t, r.withTrimmedLeft(18), juce::Justification::centredLeft);
-        };
-        h3(r_lib_s, "SAMPLES", BLUE);
-        h3(r_lib_b, "SAMPLE BANKS", YELLOW);
-        g.setColour(MUTE);
-        g.setFont(body(13));
-        g.drawFittedText("Drag a sample or a bank onto the keyboard map to put it in the program; click to select, ctrl / cmd or shift-click for several. Drop WAV or AIFF files there to bring them in.", r_hint,
-                         juce::Justification::topLeft, 4);
-        // the program line
-        g.setColour(INK);
-        g.setFont(display(20));
-        g.drawText("PROGRAM", r_prog.withWidth(100), juce::Justification::centredLeft);
-        g.setColour(MUTE);
-        g.setFont(body(14));
-        g.drawText(prog_info, r_prog.withTrimmedLeft(104 + std::min(300, r_prog.getWidth() - 104) + 10), juce::Justification::centredLeft);
-        // the axis under the keys
-        g.setFont(body(12));
-        g.drawText("C-2", r_axis, juce::Justification::centredLeft);
-        g.drawText("velocity up, keys across", r_axis, juce::Justification::centred);
-        g.drawText("G8", r_axis, juce::Justification::centredRight);
-        // the zone
-        if (zone_name.isNotEmpty()) {
-            g.setColour(INK);
-            g.setFont(display(24));
-            const int nw = (display(24)).getStringWidth(zone_name.toUpperCase());
-            g.drawText(zone_name.toUpperCase(), r_zone.withWidth(nw + 4), juce::Justification::centredLeft);
-            g.setFont(body(14));
-            g.drawText(zone_text, r_zone.withTrimmedLeft(nw + 16), juce::Justification::centredLeft, true);
-        }
-        // tabs: the group titles and the rule under them
-        for (const auto& [r, t] : tab_groups) {
-            const bool p = t == "Whole program";
-            if (p) { g.setColour(RED); g.fillRect(r.getX(), r.getY(), 6, r.getHeight()); }
-            g.setColour(MUTE);
-            g.setFont(display(15));
-            g.drawText(t.toUpperCase(), r.withTrimmedLeft(p ? 12 : 0), juce::Justification::centredLeft);
-        }
-        g.setColour(INK);
-        g.fillRect(r_tabs.getX(), r_tabs.getBottom(), r_tabs.getWidth(), 2);
-        // the effects' boxes: a rule above each but the first
-        for (auto& c : rows)
-            if (c->getProperties()["fxbox"] && c->getY() > 0) g.fillRect(params.getX(), params.getY() + c->getY() - 14, params.getWidth(), 2);
+        const int hw = hint_text.isEmpty() ? 0 : std::min(s.getWidth() / 2, th::ui(12).getStringWidth(hint_text) + 10);
+        g.setColour(th::DIM);
+        g.drawText(hint_text, s.removeFromRight(hw), juce::Justification::centredRight, true);
+        g.setColour(th::TEXT);
+        g.drawText(status_text, s, juce::Justification::centredLeft, true);
+    }
+
+    bool key(const juce::KeyPress& k)
+    {
+        const int c = k.getKeyCode();
+        const auto mods = k.getModifiers();
+        if (mods.isCommandDown() && (c == 'z' || c == 'Z')) { if (mods.isShiftDown()) redo(); else undo(); return true; }
+        if (mods.isCommandDown() && (c == 'y' || c == 'Y')) { redo(); return true; }
+        if (mods.isCommandDown() && (c == 'a' || c == 'A')) { select_all(); return true; }
+        if (!map.hasKeyboardFocus(true) && !table.hasKeyboardFocus(true)) return false;
+        if ((c == juce::KeyPress::deleteKey || c == juce::KeyPress::backspaceKey) && !picked.empty()) { remove_selected(); return true; }
+        const int step = mods.isShiftDown() ? 12 : 1;
+        if (c == juce::KeyPress::leftKey) { nudge(-step, 0); return true; }
+        if (c == juce::KeyPress::rightKey) { nudge(step, 0); return true; }
+        if (c == juce::KeyPress::upKey) { nudge(0, step); return true; }
+        if (c == juce::KeyPress::downKey) { nudge(0, -step); return true; }
+        return false;
+    }
+    static void collect(const juce::Component& c, std::vector<Control*>& out)
+    {
+        for (auto* x : c.getChildren()) { if (auto* k = dynamic_cast<Control*>(x); k && k->param()) out.push_back(k); collect(*x, out); }
     }
 };
 
-EditorView::EditorView(Processor& p) : m_(std::make_unique<Impl>(*this, p))
+EditorView::EditorView(Processor& p)
 {
     setWantsKeyboardFocus(true);
-    // the busy dot pulses
-    struct Pulse : juce::Timer {
-        Impl& m;
-        explicit Pulse(Impl& im) : m(im) { startTimer(500); }
-        void timerCallback() override { if (m.busy) { m.pulse++; m.content.repaint(m.r_status); } }
-    };
-    static_assert(sizeof(Pulse) > 0);
-    pulse_ = std::make_unique<Pulse>(*m_);
+    m_ = std::make_unique<Impl>(*this, p);
 }
-
-EditorView::~EditorView() { pulse_.reset(); m_.reset(); }
-
-void EditorView::paint(juce::Graphics& g) { g.fillAll(PAPER); }
-
+EditorView::~EditorView() { m_.reset(); }
+void EditorView::paint(juce::Graphics& g) { m_->paint(g); }
 void EditorView::set_size_pct(int pct) { m_->size_box.setSelectedId(pct, juce::dontSendNotification); }
+void EditorView::resized() { if (m_) m_->layout(); }
+bool EditorView::keyPressed(const juce::KeyPress& k) { return m_->key(k); }
 
-void EditorView::resized()
+EditorModel& EditorView::model() { return m_->model; }
+void EditorView::play(int key, bool on, int velocity) { m_->play(key, on, velocity); }
+void EditorView::undo() { m_->undo(); }
+void EditorView::redo() { m_->redo(); }
+void EditorView::show(const juce::String& upper, const juce::String& page)
 {
-    m_->vp.setBounds(getLocalBounds());
-    m_->layout();
+    if (page.isNotEmpty()) m_->set_page(page);
+    if (upper.isNotEmpty()) { m_->upper = upper; m_->layout(); m_->refresh(); }
 }
-
-bool EditorView::keyPressed(const juce::KeyPress& k)
+void EditorView::select_zones(int first, int count)
 {
-    if ((k.getKeyCode() == juce::KeyPress::deleteKey || k.getKeyCode() == juce::KeyPress::backspaceKey) && !m_->model.sel.sample.empty()) {
-        m_->remove_selected();
-        return true;
-    }
+    const auto zs = m_->model.zones(m_->model.prog);
+    std::set<ZoneKey> k;
+    for (int i = first; i < std::min(int(zs.size()), first + count); i++) k.insert(key_of(zs[size_t(i)]));
+    if (!k.empty()) m_->select(k, key_of(zs[size_t(first)]));
+}
+juce::StringArray EditorView::shown_params() const
+{
+    std::vector<Control*> c;
+    Impl::collect(m_->body, c);
+    juce::StringArray s;
+    for (auto* x : c) s.add(x->param()->label);
+    return s;
+}
+bool EditorView::set_shown(const juce::String& label, int value)
+{
+    std::vector<Control*> c;
+    Impl::collect(m_->body, c);
+    for (auto* x : c) if (x->param()->label == label) { const P p = x->param(); p->put(value); return true; }
     return false;
 }
+juce::StringArray EditorView::pages() { juce::StringArray s; for (const auto& p : PAGES) s.add(p.title); return s; }
 
 }  // namespace aseries

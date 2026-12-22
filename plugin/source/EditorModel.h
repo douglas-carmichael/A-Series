@@ -9,10 +9,12 @@
 
 #include <juce_core/juce_core.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -66,7 +68,7 @@ public:
 
     // ---- what the editor knows of the sampler's memory (lock `m` to read) ----
     struct Entry { std::string name; int type = 16; std::vector<uint8_t> ee; };   // ee: the 56-byte easy edit block
-    struct Program { std::string name; std::vector<Entry> entries; bool empty = false; };
+    struct Program { std::string name; std::vector<Entry> entries; bool empty = false, unread = false; };   // unread: its dump is still to come
     struct Sample { std::vector<uint8_t> block; std::string wave, wave_r; bool stereo = false; };   // block: 224 bytes; wave_r: the R wave
     struct Bank { std::vector<uint8_t> block; uint32_t enable[3] = {}; std::vector<std::string> members; };
     struct ProgParams { std::map<std::string, int> v; std::vector<std::vector<int>> fx; std::vector<std::vector<bool>> fx_have; };
@@ -98,13 +100,19 @@ public:
     void select_program(const std::string& n);
     void set_param(const Zone& z, const SampleParam& p, int v);
     void set_easy(const std::string& prog_no, int idx, const EasyParam& e, int v);
-    void set_zone_range(const Zone& z, int kl, int kh, int vl, int vh, int orig);   // a zone dragged on the map
+    // The set_* calls show at once (the state above changes before they return) and are sent in the background; while one waits to be
+    // sent, a newer value of the same parameter takes its place, so a knob can be dragged live at whatever pace the sampler takes.
+    void set_zone_range(const std::string& prog_no, const Zone& z, int kl, int kh, int vl, int vh, int orig);   // a zone moved from z.raw
     void read_program_params(const std::string& prog_no);
     void set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size);
     void set_fx_param(const std::string& prog_no, int e, int k, int value);
     void set_fx_type(const std::string& prog_no, int e, int type);
     // done: what the status line shows when it worked (otherwise it goes blank)
     void link(const std::string& prog_no, const std::string& name, int type, bool on, const std::string& done = "");
+    // a sample or bank put back into a program with the settings it had there (its easy edit block): undoes a removal
+    void relink(const std::string& prog_no, const Entry& was);
+    // an effect's type and the values it had (undoes a type change: the sampler loads the type's own settings)
+    void restore_fx(const std::string& prog_no, int e, int type, const std::vector<int>& values, const std::vector<bool>& have);
     std::map<std::string, std::string> bank_of;        // a sample that is a member of a bank -> its bank (the sampler only links the bank)
     std::string bank_of_sample(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); auto it = bank_of.find(sample); return it == bank_of.end() ? std::string() : it->second; }
     bool in_program(const std::string& prog_no, const std::string& name, int type);
@@ -122,6 +130,16 @@ public:
     // a sample renamed (up to 16 characters) through the firmware's own Rename dialog, which keeps it where programs and banks use it;
     // a program renamed (up to 8) by its dump sent back with the new name
     void rename_sample(const std::string& from, const std::string& to);
+    // the sample's waves (L, and R when it is stereo) read into `waves` for the wave editor, unless they are there
+    using Wave = std::shared_ptr<const std::vector<int16_t>>;
+    void load_wave(const std::string& sample);
+    Wave wave(const std::string& wave_name) { std::lock_guard<std::recursive_mutex> l(m); auto it = waves.find(wave_name); return it == waves.end() ? Wave() : it->second; }
+    bool loading_wave(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); return wave_loading_ == sample; }
+    bool wave_failed(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); return wave_failed_ == sample; }
+    std::map<std::string, Wave> waves;                 // by wave name (lock m)
+    // the part of the sample that plays, cut into `slices` equal pieces (0: at its hits), each a new sample on its own key from `key`
+    // up, in a new program named after the sample
+    void slice_to_keys(const Zone& z, int slices, int key);
     void rename_program(const std::string& prog_no, const std::string& to);
 
     std::function<void()> on_change;                   // message thread: render again
@@ -131,7 +149,12 @@ public:
 private:
     using Bytes = std::vector<uint8_t>;
     using Match = std::function<bool(const Bytes&)>;
-    void job(std::function<void()> fn, std::function<void(const std::string&)> on_error = {});
+    void job(std::function<void()> fn, std::function<void(const std::string&)> on_error = {});   // (one after the other)
+    void edit_job(const std::string& key, std::function<void()> local, std::function<void()> send);
+    bool param_local(const Zone& z, const SampleParam& p, int v, std::string& target, int& ttype);   // false: the sample is not known
+    void param_send(const std::string& target, int ttype, const SampleParam& p, int v);
+    void name_program(const std::string& no, const std::string& name);   // (its first 8 characters) by its own dump sent back
+    std::string empty_program();                       // the first program with nothing in it; throws when there is none
     void worker();
     void changed();
     void midi(const Bytes& b);
@@ -144,6 +167,8 @@ private:
     void identify();
     void read_all_job();
     void read_program(const std::string& n);
+    void read_rest(int gen);                           // the programs still unread, one job each; the sound goes on
+    std::atomic<int> read_gen_{0};
     Sample& read_sample(const std::string& name, bool force = false);
     Bank& read_bank(const std::string& name, bool force = false);
     void read_bank_members(const std::string& name);    // the members only (fills bank_of), not the samples' own dumps
@@ -152,7 +177,6 @@ private:
     std::vector<int> read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have);
     void read_program_params_job(const std::string& prog_no);
     void set_param_now(const Zone& z, const SampleParam& p, int v);
-    void set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v);
     std::vector<std::string> import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key);
     std::vector<int16_t> read_wave(const std::string& wave);   // the wave dump (WD): the 16-bit words of a wave
     void send_bulk(const std::string& kind, const std::string& name, const Bytes& data);   // a bulk dump to the sampler (Bulk Protect off)
@@ -169,6 +193,11 @@ private:
     std::mutex q_m_;
     std::condition_variable q_cv_;
     std::deque<std::function<void()>> q_;
+    struct Edit { std::function<void()> local, send; };
+    std::map<std::string, Edit> edits_;                // (q_m_) the newest value of each parameter still to be sent
+    uint64_t epoch_ = 0;                               // (q_m_) an edit never moves ahead of another kind of job
+    std::atomic<bool> change_posted_{false};
+    std::string wave_loading_, wave_failed_;           // (lock m)
     bool quit_ = false, ed_on_ = false;
     std::deque<Bytes> inbox_;                          // whole SysEx messages not yet waited for (worker thread)
     Bytes in_buf_;
