@@ -12,7 +12,7 @@ SRCS="$SMU/compat/compat.cpp $SMU/mame/cpu/sh.cpp $SMU/mame/cpu/sh2.cpp $SMU/mam
  $SMU/mame/cpu/sh_adc.cpp $SMU/mame/cpu/sh_bsc.cpp $SMU/mame/cpu/sh_cmt.cpp $SMU/mame/cpu/sh_dmac.cpp $SMU/mame/cpu/sh_intc.cpp
  $SMU/mame/cpu/sh_mtu.cpp $SMU/mame/cpu/sh_port.cpp $SMU/mame/cpu/sh_sci.cpp
  $SMU/mame/sound/swp30.cpp $SMU/mame/sound/swp30_jit.cpp
- src/a4000.cpp src/aieb1.cpp src/rs7000lcd/sed1335.cpp web/aseries_wasm.cpp"
+ src/a4000.cpp src/board_state.cpp src/aieb1.cpp src/rs7000lcd/sed1335.cpp web/aseries_wasm.cpp"
 mkdir -p build-wasm
 OBJS=""
 for s in $SRCS; do

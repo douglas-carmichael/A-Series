@@ -34,6 +34,36 @@ public:
 
     bool sda_out() const { return out_; }           // true = released
 
+    template <typename IO> void state(IO &s)
+    {
+        s.tag("eeprom");
+        if (s.writing()) {
+            s.fixed(mem_, "EEPROM");
+            uint8_t st = uint8_t(state_);
+            s.v(st); s.v(bit_);
+            s.v(shift_); s.v(txbyte_); s.v(addr_);
+            s.v(pscl_); s.v(psda_); s.v(out_); s.v(tx_); s.v(txnext_); s.v(master_ack_);
+            return;
+        }
+        std::vector<uint8_t> mem_tmp(mem_.size(), 0xFF);
+        s.fixed(mem_tmp, "EEPROM");
+        uint8_t st = 0;
+        int bit = 0;
+        uint8_t shift = 0, txbyte = 0;
+        uint32_t addr = 0;
+        bool pscl = true, psda = true, out = true, tx = false, txnext = false, mack = false;
+        s.v(st); s.v(bit);
+        s.v(shift); s.v(txbyte); s.v(addr);
+        s.v(pscl); s.v(psda); s.v(out); s.v(tx); s.v(txnext); s.v(mack);
+        if (!s.ok()) return;
+        if (st > uint8_t(Wdata)) { s.fail("invalid EEPROM state"); return; }
+        if (bit < 0 || bit > 9) { s.fail("invalid EEPROM bit counter"); return; }
+        mem_ = std::move(mem_tmp);
+        state_ = State(st); bit_ = bit;
+        shift_ = shift; txbyte_ = txbyte; addr_ = addr;
+        pscl_ = pscl; psda_ = psda; out_ = out; tx_ = tx; txnext_ = txnext; master_ack_ = mack;
+    }
+
 private:
     enum State { Idle, Dev, AddrHi, AddrLo, Wdata };
 

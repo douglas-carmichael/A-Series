@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <random>
 #include <regex>
 
@@ -405,11 +406,20 @@ void EditorModel::worker()
             const bool got = ed_on_ ? q_cv_.wait_for(l, std::chrono::seconds(2), [this] { return quit_ || !q_.empty(); })
                                     : (q_cv_.wait(l, [this] { return quit_ || !q_.empty(); }), true);
             if (quit_) return;
-            if (!got || q_.empty()) { l.unlock(); proc.ed_mode(false); ed_on_ = false; continue; }
+            if (!got || q_.empty()) { l.unlock(); proc.ed_mode(false); ed_on_ = false; ed_gen_ = 0; continue; }
             fn = std::move(q_.front());
             q_.pop_front();
         }
-        if (!ed_on_ && proc.running()) { proc.ed_mode(true); ed_on_ = true; sleep_ms(60); }
+        if (proc.running()) {
+            const uint64_t g = proc.engine_gen();
+            if (!ed_on_ || g != ed_gen_) {
+                { std::lock_guard<std::recursive_mutex> ml(m); model_ = proc.is_a5000() ? "0475" : "0474"; }
+                proc.ed_mode(true);
+                ed_on_ = true;
+                ed_gen_ = g;
+                sleep_ms(60);
+            }
+        }
         fn();
     }
 }
@@ -1323,7 +1333,7 @@ void EditorModel::relink(const std::string& prog_no, const Entry& was)
 
 // ==================================================================================================== WAV / AIFF in
 namespace {
-struct Audio { std::vector<std::vector<int16_t>> ch; int rate = 44100; bool loop = false; uint32_t loop0 = 0, loop1 = 0; };
+struct Audio { std::vector<std::vector<int16_t>> ch; int rate = 44100; bool loop = false; uint32_t loop0 = 0, loop1 = 0; uint32_t root = 60; };
 
 Audio parse_audio(const juce::File& f)
 {
@@ -1369,7 +1379,7 @@ Bytes wav_bytes(const Audio& a)   // a 16-bit WAV (with a smpl chunk for a loop)
     put32(b, 28, uint32_t(a.rate) * 2 * ch); put16(b, 32, 2 * ch); put16(b, 34, 16);
     size_t o = 36;
     if (smpl) {
-        tag(b, o, "smpl"); put32(b, o + 4, smpl); put32(b, o + 8 + 12, uint32_t(std::lround(1e9 / a.rate))); put32(b, o + 8 + 16, 60);
+        tag(b, o, "smpl"); put32(b, o + 4, smpl); put32(b, o + 8 + 12, uint32_t(std::lround(1e9 / a.rate))); put32(b, o + 8 + 16, a.root);
         put32(b, o + 8 + 28, 1); put32(b, o + 8 + 44, 0); put32(b, o + 8 + 48, a.loop0); put32(b, o + 8 + 52, a.loop1);
         o += 8 + smpl;
     }
@@ -1471,8 +1481,12 @@ std::vector<std::string> EditorModel::import_job(const std::vector<juce::File>& 
     for (const auto& it : items) if (!have.count(lower(it.name))) missing += (missing.empty() ? "" : ", ") + it.name;
     if (!missing.empty()) throw Fail("the sampler did not import " + missing + " (is it on a DISK page with a box open?)");
     { std::lock_guard<std::recursive_mutex> l(m); for (const auto& it : items) objects.push_back({16, it.name}); }
+    // a note in a file's name (C3, F#2) is where that file goes, when every file has one; otherwise one key each from `key`
+    std::vector<int> named;
+    for (const auto& f : files) named.push_back(zonetemplate::note_from_name(f.getFileNameWithoutExtension().toStdString()));
+    const bool by_name = !named.empty() && std::all_of(named.begin(), named.end(), [](int n) { return n >= 0; });
     for (size_t i = 0; i < items.size(); i++) {
-        const int k = std::min(127, key + int(i)), lo = items.size() == 1 ? 0 : k, hi = items.size() == 1 ? 127 : k;
+        const int k = by_name ? named[i] : std::min(127, key + int(i)), lo = items.size() == 1 ? 0 : k, hi = items.size() == 1 ? 127 : k;
         midi(obj_link(prog_no, 20, items[i].name, 16, true));
         sleep_ms(150);
         midi(cat({obj_select(items[i].name, 16), obj_edit({2, 6, 0}, uint32_t(k), 1), obj_edit({2, 6, 1}, uint32_t(k), 1), obj_edit({2, 11}, uint32_t(lo), 1),
@@ -1706,6 +1720,106 @@ std::string EditorModel::run_keys(const std::vector<std::string>& steps, int tim
     return st < 0 ? (fail.empty() ? "?" : fail) : "";
 }
 
+bool EditorModel::current_param(const Zone& z, const SampleParam& p, int& out)
+{
+    std::lock_guard<std::recursive_mutex> l(m);
+    if (!z.bank.empty()) {
+        auto it = banks.find(z.bank);
+        if (it != banks.end() && bank_enabled(&it->second, p.p2)) { out = read_param(p, it->second.block); return true; }
+    }
+    auto it = samples.find(z.sample);
+    if (it == samples.end()) return false;
+    out = read_param(p, it->second.block);
+    return true;
+}
+
+bool EditorModel::group_copyable(const std::string& g) { return g != "Wave" && g != "In this program"; }
+bool EditorModel::param_copyable(const SampleParam& p)
+{
+    if (!group_copyable(p.group)) return false;
+    return !(p.p2 == 10 || p.p2 == 11 || p.p2 == 37 || p.p2 == 38 || p.p2 == 6);   // key range, velocity range, original key
+}
+
+bool EditorModel::save_page_file(const Zone& z, const std::string& group, const juce::File& f, std::string& err)
+{
+    if (!group_copyable(group)) { err = "The " + group + " page is not saved: its numbers belong to one wave."; return false; }
+    zonetemplate::Page pg;
+    pg.group = group;
+    for (const auto& p : ed::sample_params()) {
+        if (group != p.group || !param_copyable(p)) continue;
+        int v;
+        if (!current_param(z, p, v)) continue;
+        pg.items.push_back({p.p2, p.sub, p.sub2, p.bit, v, p.label});
+    }
+    if (pg.items.empty()) { err = "Nothing on this page to save."; return false; }
+    const std::string t = zonetemplate::write(pg);
+    if (!f.replaceWithData(t.data(), t.size())) { err = "Could not write " + f.getFullPathName().toStdString(); return false; }
+    return true;
+}
+
+std::string EditorModel::load_page_file(const juce::File& f, std::vector<std::pair<int, int>>& clip, std::string& err)
+{
+    clip.clear();
+    const auto pg = zonetemplate::read(f.loadFileAsString().toStdString(), &err);
+    if (!pg) return {};
+    const auto& all = ed::sample_params();
+    for (const auto& it : pg->items)
+        for (size_t i = 0; i < all.size(); i++) {
+            const auto& p = all[i];
+            if (p.p2 == it.p2 && p.sub == it.sub && p.sub2 == it.sub2 && p.bit == it.bit && pg->group == p.group && param_copyable(p)) {
+                clip.push_back({int(i), std::clamp(it.value, p.min, p.max)});
+                break;
+            }
+        }
+    if (clip.empty()) { err = "No setting in this file fits a page of this version."; return {}; }
+    return pg->group;
+}
+
+void EditorModel::export_sample(const std::string& sample, const juce::File& f)
+{
+    job([this, sample, f] {
+        Turbo t(proc);
+        Audio a;
+        uint32_t loop0 = 0, loop1 = 0;
+        int mode = 0, orig = 60;
+        std::string wl, wr;
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            auto it = samples.find(sample);
+            if (it == samples.end()) throw Fail("no sample " + sample);
+            const auto get = [&](int p2) { for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.sub < 0) return read_param(p, it->second.block); return 0; };
+            a.rate = std::max(1000, get(7));
+            mode = get(12);
+            loop0 = uint32_t(get(16));
+            loop1 = uint32_t(get(18));
+            orig = get(6);
+            wl = it->second.wave;
+            if (it->second.stereo) wr = it->second.wave_r;
+        }
+        std::vector<int16_t> l, r;
+        {
+            const Wave hl = wave(wl), hr = wr.empty() ? Wave() : wave(wr);
+            if (hl && (wr.empty() || hr)) { l = *hl; if (hr) r = *hr; }
+        }
+        if (l.empty()) {
+            status("Reading the wave " + juce::String(wl) + "…", true);
+            l = read_wave(wl);
+            if (!wr.empty()) r = read_wave(wr);
+        }
+        if (l.empty()) throw Fail("the wave of " + sample + " is empty");
+        a.ch.push_back(std::move(l));
+        if (!r.empty() && r.size() == a.ch[0].size()) a.ch.push_back(std::move(r));
+        a.loop = (mode == 1 || mode == 2) && loop1 > loop0 && loop1 <= a.ch[0].size();
+        a.loop0 = loop0;
+        a.loop1 = loop1;
+        a.root = uint32_t(std::clamp(orig, 0, 127));
+        const Bytes b = wav_bytes(a);
+        if (!f.replaceWithData(b.data(), b.size())) throw Fail("could not write " + f.getFullPathName().toStdString());
+        status("The sample " + juce::String(sample) + " is in " + f.getFileName() + " (" + juce::String(int(a.ch[0].size())) + " words at " + juce::String(a.rate) + " Hz" +
+                   (a.ch.size() == 2 ? ", stereo" : "") + (a.loop ? ", with its loop" : "") + ").", false);
+    });
+}
+
 void EditorModel::rename_sample(const std::string& from, const std::string& to)
 {
     job([this, from, to] { Turbo t(proc); rename_sample_job(from, to); changed(); });
@@ -1770,6 +1884,63 @@ void EditorModel::rename_sample_job(const std::string& from, const std::string& 
         if (sel.sample == from) sel.sample = to;
     }
     status("The sample " + juce::String(from) + " is now " + juce::String(to) + ".", false);
+}
+
+void EditorModel::remove_from_bank(const std::string& bank, const std::string& sample)
+{
+    job([this, bank, sample] { Turbo t(proc); bank_link_job(bank, sample, false); changed(); });
+}
+
+void EditorModel::add_to_bank(const std::string& bank, const std::string& sample)
+{
+    job([this, bank, sample] { Turbo t(proc); bank_link_job(bank, sample, true); changed(); });
+}
+
+std::vector<std::string> EditorModel::samples_in_no_bank()
+{
+    std::lock_guard<std::recursive_mutex> l(m);
+    std::vector<std::string> out;
+    for (const auto& o : objects)
+        if (o.type == 16 && !bank_of.count(o.name)) out.push_back(o.name);
+    return out;
+}
+
+void EditorModel::bank_link_job(const std::string& bank, const std::string& sample, bool on)
+{
+    // The sampler takes the link between a bank and a sample as it takes the one between a program and a sample: F0 43 1n 58 04, the upper
+    // object (the bank, type 17), the lower (the sample, type 16) and 1 to link or 0 to unlink.  bZone, the old Windows editor, sent exactly
+    // this for "add to bank" and "remove from bank".  Tried on the firmware: an unlinked sample stays in memory as a sample of its own and a
+    // sample that is not a member is ignored; a linked one goes to the end of the bank's list, and one that belongs to another bank is ignored
+    // (a sample is in one bank at most).
+    size_t n_members = 0;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto it = banks.find(bank);
+        if (it == banks.end()) throw Fail("no sample bank " + bank + " in the sampler's memory");
+        const auto& mem = it->second.members;
+        n_members = mem.size();
+        const bool member = std::find(mem.begin(), mem.end(), sample) != mem.end();
+        if (!on && !member) throw Fail(sample + " is not a member of the bank " + bank);
+        if (on && member) throw Fail(sample + " is a member of the bank " + bank + " already");
+        if (on) {
+            auto other = bank_of.find(sample);
+            if (other != bank_of.end() && other->second != bank)
+                throw Fail(sample + " is in the bank " + other->second + "; a sample can be in one bank only. Take it out of that bank first.");
+        }
+    }
+    status(juce::String(on ? "Putting the sample " : "Taking the sample ") + juce::String(sample) + (on ? " into the bank " : " out of the bank ") + juce::String(bank) + "…", true);
+    midi(obj_link(bank, 17, sample, 16, on));
+    sleep_ms(400);
+    // the sampler's own bank says whether it took
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (auto it = bank_of.begin(); it != bank_of.end();) it = it->second == bank ? bank_of.erase(it) : std::next(it);
+    }
+    const size_t now = read_bank(bank, true).members.size();
+    if (on ? now != n_members + 1 : now + 1 != n_members)
+        throw Fail(on ? "the sampler did not put " + sample + " into the bank " + bank + " (is the bank full?)" : "the sampler did not take " + sample + " out of the bank " + bank);
+    status(on ? "The sample " + juce::String(sample) + " is in the bank " + juce::String(bank) + "; it plays with the bank now."
+              : "The sample " + juce::String(sample) + " is out of the bank " + juce::String(bank) + "; it is a sample of its own now.", false);
 }
 
 void EditorModel::rename_program(const std::string& prog_no, const std::string& to)

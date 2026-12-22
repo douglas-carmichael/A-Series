@@ -10,6 +10,8 @@
 #include <functional>
 #include <vector>
 
+namespace rs7000lcd { class StateIO; }
+
 namespace a4000 {
 
 class Fdc765 {
@@ -21,14 +23,14 @@ public:
     // The disk image: a plain sector dump, cylinder / head / sector order.  Geometry from the size: 1440 KB (80 x 2 x 18 x 512),
     // 720 KB (80 x 2 x 9 x 512), 1200 KB (80 x 2 x 15 x 512), 1232 KB (77 x 2 x 8 x 1024).  Returns false for any other size.
     static bool known_size(size_t n) { return n == 1474560 || n == 737280 || n == 1228800 || n == 1261568; }
-    bool insert(std::vector<uint8_t> image, bool write_protect)
+    bool insert(std::vector<uint8_t> image, bool write_protect, bool dirty = false)
     {
         static const struct { size_t size; int cyl, spt, n; } geo[] = {
             {1474560, 80, 18, 2}, {737280, 80, 9, 2}, {1228800, 80, 15, 2}, {1261568, 77, 8, 3}};
         for (const auto &g : geo)
             if (image.size() == g.size) {
                 empty_polls_ = 0;
-                disk_ = std::move(image); cyls_ = g.cyl; spt_ = g.spt; n_ = g.n; wp_ = write_protect; dirty_ = false; changed_ = true;
+                disk_ = std::move(image); cyls_ = g.cyl; spt_ = g.spt; n_ = g.n; wp_ = write_protect; dirty_ = dirty; changed_ = true;
                 return true;
             }
         return false;
@@ -41,6 +43,8 @@ public:
     int empty_polls() const { return empty_polls_; }
     bool has_disk() const { return !disk_.empty(); }
     bool dirty() const { return dirty_; }
+    bool write_protected() const { return wp_; }
+    bool changed() const { return changed_; }
     const std::vector<uint8_t> &image() const { return disk_; }
     void clear_dirty() { dirty_ = false; }
 
@@ -51,6 +55,23 @@ public:
     bool motor_on() const { return ctl_written_ && !(ctl_ & 0x10); }
     void control_w(uint8_t v) { ctl_ = v; ctl_written_ = true; }
     uint8_t last_cmd() const { return cmd_; }
+    void state(rs7000lcd::StateIO &s);
+    // Transfers only host-owned disk image/geometry/dirty state (leaves controller registers intact).
+    void adopt_media_from(Fdc765 &src)
+    {
+        disk_ = std::move(src.disk_);
+        cyls_ = src.cyls_; spt_ = src.spt_; n_ = src.n_;
+        wp_ = src.wp_; dirty_ = src.dirty_;
+    }
+    void take_media(std::vector<uint8_t> &out, bool &wp, bool &dirty)
+    {
+        out = std::move(disk_);
+        wp = wp_;
+        dirty = dirty_;
+        disk_.clear();
+        wp_ = false;
+        dirty_ = false;
+    }
 
     void write(uint8_t v)
     {

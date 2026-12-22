@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 #include <thread>
@@ -238,7 +239,51 @@ void run_made_up()
     check(value(m, "PIANO C2", "Key low") == value(m, "PIANO C2", "Key high"), "the low key stops at the high one");
     ui([&] { view->undo(); });
     check(value(m, "PIANO C2", "Key low") == 42 && value(m, "PIANO C2", "Key high") == 53, "undo a range");
+    for (const int w : {1280, 980})
+        for (const auto& pg : EditorView::pages()) {
+            juce::String over;
+            ui([&] {
+                view->setSize(w, 820);
+                view->show("Keymap", pg);
+                std::vector<juce::Component*> b;
+                for (auto* c : view->getChildren()) if (c->isVisible() && dynamic_cast<juce::Button*>(c)) b.push_back(c);
+                for (size_t i = 0; i < b.size(); i++) for (size_t j = i + 1; j < b.size(); j++)
+                    if (b[i]->getBounds().intersects(b[j]->getBounds())) over << dynamic_cast<juce::Button*>(b[i])->getButtonText() << " / " << dynamic_cast<juce::Button*>(b[j])->getButtonText() << " ";
+            });
+            if (over.isNotEmpty()) check(false, pg + ", " + juce::String(w) + " wide: buttons overlap: " + over);
+        }
     run_mouse(*view, m);
+    // a page kept in a file and put on other zones; what belongs to the zone alone stays
+    {
+        const juce::File f = juce::File::createTempFile(".txt");
+        std::string err;
+        bool saved = false, loaded = false;
+        int cut = 0, key = 0;
+        ui([&] {
+            view->select_zones(0, 1);
+            view->show("Keymap", "Filter");
+            view->set_shown("Cutoff", 21);
+            cut = value(m, "PIANO C2", "Cutoff");
+            saved = m.save_page_file(m.zones(m.prog)[0], "Filter", f, err);
+            view->select_zones(1, 1);
+            view->show("Keymap", "Amp");
+            loaded = view->load_page(f);
+        });
+        check(saved && loaded && cut != 21 && value(m, "PIANO C2", "Cutoff") == 21, "a page saved in a file and loaded onto another zone (" + juce::String(cut) + " to " + juce::String(value(m, "PIANO C2", "Cutoff")) + ")");
+        ui([&] { view->undo(); });
+        check(value(m, "PIANO C2", "Cutoff") == cut, "loading a page is one step to undo");
+        ui([&] {
+            view->select_zones(0, 1);
+            saved = m.save_page_file(m.zones(m.prog)[0], "Mapping", f, err);
+            view->select_zones(1, 1);
+            key = value(m, "PIANO C2", "Key low");
+            loaded = view->load_page(f);
+        });
+        check(saved && loaded && value(m, "PIANO C2", "Key low") == key, "a Mapping page leaves the key range");
+        ui([&] { view->undo(); f.replaceWithText("not a page"); loaded = view->load_page(f); });
+        check(!loaded, "another file is refused");
+        f.deleteFile();
+    }
     ui([&] { view->show("Waveform", "Wave"); view->select_zones(3, 1); });
     shot(*view, "waveform");
     ui([&] { view->show("Zones", "Amp"); });
@@ -358,6 +403,20 @@ void run_live(const juce::File& dir, const juce::String& fw)
             check(beat != names.end() && wait(90000, [&] { return m.samples.count(*beat) && m.wave(m.samples[*beat].wave) != nullptr; }), "the waveform is read");
             settle(60000);
             shot(*view, "live 3 waveform");
+            {
+                const juce::File out = dir.getChildFile("exported.wav");
+                ui([&] { m.export_sample(*beat, out); });
+                check(wait(60000, [&] { return out.existsAsFile(); }) && settle(60000), "a sample saved as a WAV");
+                juce::MemoryBlock d;
+                out.loadFileAsData(d);
+                const auto w = m.wave(m.samples[*beat].wave);
+                const auto* p = static_cast<const uint8_t*>(d.getData());
+                size_t o = 12, n = 0;
+                while (o + 8 <= d.getSize()) { n = size_t(juce::ByteOrder::littleEndianInt(p + o + 4)); if (!std::memcmp(p + o, "data", 4)) break; o += 8 + n + (n & 1); }
+                bool same = w && o + 8 + n <= d.getSize() && n == w->size() * 2;
+                for (size_t i = 0; same && i < w->size(); i++) same = int16_t(juce::ByteOrder::littleEndianShort(p + o + 8 + 2 * i)) == (*w)[i];
+                check(same, "the WAV has the sampler's own words");
+            }
             std::optional<EditorModel::Zone> z;
             ui([&] { for (const auto& q : m.zones(m.prog)) if (beat != names.end() && q.sample == *beat) z = q; });
             if (z) {

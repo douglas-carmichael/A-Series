@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,22 @@ void key_pos(int code, int& row, int& bit)
     if (code < 8) { row = 0; bit = code; }
     else if (code < 14) { row = 1; bit = code - 8; }
     else { row = 2; bit = code - 14; }
+}
+
+int normalize_simm_mb(int mb) noexcept
+{
+    if (mb >= 128) return 128;
+    if (mb >= 64) return 64;
+    if (mb >= 32) return 32;
+    if (mb >= 16) return 16;
+    if (mb >= 8) return 8;
+    return 0;
+}
+
+// the Bulk Protect switch of firmware V2 (0475mst1): the byte at 0x15F7236, which the code at 0x87C70 / 0x8A1E0 addresses
+uint32_t protect_addr(a4000::Board& b)
+{
+    return b.read32(0x87CA4) == 0x015F7236u && b.read32(0x8A21C) == 0x015F7236u ? 0x15F7236u : 0;
 }
 
 // MIDI OUT bytes -> whole messages (running status, SysEx)
@@ -86,6 +103,7 @@ struct Processor::Engine {
     uint64_t knob_release[5] = {};
     std::vector<float> fifo;                           // 44.1 kHz, interleaved stereo, not yet played
     AdcIn adc;                                         // the host's audio input to the A/D converter's 44.1 kHz
+    std::vector<float> in_l, in_r;                     // sanitized host Audio In scratch (pre-allocated off-RT)
     std::vector<int16_t> in_pcm;
     juce::LagrangeInterpolator interp[2];
     // Multiple Audio Out: the AIEB1 on the board, its 8 outputs (AS1..AS6, DIGITAL L/R) as the fifo has the main pair (8 a frame,
@@ -101,6 +119,9 @@ struct Processor::Engine {
     uint64_t eeprom_seen = 0;                          // Board::eeprom_writes at the last capture
     MidiParser midi_out;
     bool a5000 = false;
+    int simm = 128;
+    uint64_t gen = 0;
+    bool restored = false;
     juce::File floppy_target;                          // where the floppy in the drive writes back to (this thread's own copy)
     bool floppy_made = false;                          // a floppy made from a zip: written back whatever Settings' write-back says
     // the editor (Processor::ed_*)
@@ -134,7 +155,10 @@ Processor::Processor()
     : AudioProcessor(make_buses())
 {
     load_settings();
-    multi_out = settings().multi_out;                  // (a project may say otherwise: setStateInformation)
+    const Settings s = settings();
+    inst_a5000_ = s.a5000;
+    inst_simm_ = normalize_simm_mb(s.simm);
+    multi_out = s.multi_out;                           // (a project may say otherwise: setStateInformation)
     keeper_ = std::thread([this] { keeper_main(); });
     start_boot();
 }
@@ -145,7 +169,8 @@ Processor::~Processor()
     keeper_quit_ = true;
     if (keeper_.joinable()) keeper_.join();
     folder_writeback_now();
-    stop_engine();
+    stop_engine(false);
+    ActiveStateClaims::global().release(this);
     { std::lock_guard<std::mutex> l(media_m_); media_.internal.reset(); }
     release_internal();
 }
@@ -181,8 +206,9 @@ void Processor::load_settings()
     juce::PropertiesFile pf(sf, settings_options());
     Settings s;
     s.fw_folder = pf.getValue("fw_folder");
-    s.library = pf.getValue("library");
-    if (s.library.isEmpty())                           // (before m47: the three folders of the FLOPPY, DRIVE / CD and FOLDER views)
+    if (pf.containsKey("library"))
+        s.library = pf.getValue("library");
+    else                                               // (before m47: the three folders of the FLOPPY, DRIVE / CD and FOLDER views)
         for (const char* k : {"browse_folder", "image_folder", "floppy_folder"})
             if (s.library.isEmpty()) s.library = pf.getValue(k);
     s.scsi_folder = pf.getValue("scsi_folder");
@@ -201,14 +227,33 @@ void Processor::load_settings()
     // the LCD and the framebuffer's look the user chose last: what a new instance starts with (a project's own look overrides it, setStateInformation)
     set_look(false, {pf.getIntValue("lcd_contrast", 50), pf.getIntValue("lcd_hue", 0), pf.getBoolValue("lcd_inv", false)});
     set_look(true, {pf.getIntValue("fb_contrast", 50), pf.getIntValue("fb_hue", 100), pf.getBoolValue("fb_inv", true)});
+    // the sizes last used (a project's own, when it has them, replace these in setStateInformation)
+    editor_width = pf.getIntValue("ui_width", 0);
+    ed_w = pf.getIntValue("ui_ed_w", 1280);
+    ed_h = pf.getIntValue("ui_ed_h", 820);
+    ed_size = pf.getIntValue("ui_ed_size", 100);
+    set_size = pf.getIntValue("ui_set_size", 0);
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
+    writeback_.store(s.writeback, std::memory_order_relaxed);
+    fast_load_.store(s.fast_load, std::memory_order_relaxed);
     std::lock_guard<std::mutex> l(settings_m_);
     settings_ = s;
 }
 
 // the look as the settings page last set it, into the settings file (every new instance starts from it; a saved project keeps its own)
+void Processor::remember_layout()
+{
+    juce::PropertiesFile pf(settings_dir().getChildFile("A-Series.settings"), settings_options());
+    pf.setValue("ui_width", editor_width.load());
+    pf.setValue("ui_ed_w", ed_w.load());
+    pf.setValue("ui_ed_h", ed_h.load());
+    pf.setValue("ui_ed_size", ed_size.load());
+    pf.setValue("ui_set_size", set_size.load());
+    pf.saveIfNeeded();
+}
+
 void Processor::remember_look()
 {
     juce::PropertiesFile pf(settings_dir().getChildFile("A-Series.settings"), settings_options());
@@ -264,10 +309,19 @@ void Processor::set_settings(const Settings& s, bool reboot)
         settings_ = s;
         settings_.enc_midi = juce::String(enc_midi.save());   // (the learn is not the dialog's)
     }
+    if (s.a5000 != old.a5000) inst_a5000_ = s.a5000;
+    if (s.simm != old.simm) inst_simm_ = normalize_simm_mb(s.simm);
     dac_model_ = s.dac_model;                          // (the audio thread switches at its next block)
+    writeback_.store(s.writeback, std::memory_order_relaxed);
+    fast_load_.store(s.fast_load, std::memory_order_relaxed);
     save_settings();
-    // the folder drive: (re)built when its folder or id changes
-    if (s.scsi_folder != old.scsi_folder || s.scsi_id != old.scsi_id || s.scsi_mb != old.scsi_mb || !media_.folder != s.scsi_folder.isEmpty()) {
+    // the folder drive: (re)built when its folder or id changes (or on Apply folders and restart if previously unmounted)
+    bool folder_mismatch = false;
+    if (reboot) {
+        std::lock_guard<std::mutex> l(media_m_);
+        folder_mismatch = !media_.folder != s.scsi_folder.isEmpty();
+    }
+    if (s.scsi_folder != old.scsi_folder || s.scsi_id != old.scsi_id || s.scsi_mb != old.scsi_mb || folder_mismatch) {
         folder_writeback_now();
         std::shared_ptr<FolderDrive> d;
         std::string msg;
@@ -305,7 +359,187 @@ void Processor::set_settings(const Settings& s, bool reboot)
     if (reboot) start_boot();
 }
 
-void Processor::restart() { start_boot(); }
+void Processor::restart()
+{
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        pending_state_.reset();
+        missing_state_file_.clear();
+        state_status_.missing_file_warn = false;
+        if (state_file_.isEmpty()) state_status_.state_file.clear();
+        if (!state_status_.missing_dir_warn) state_status_.note.clear();
+    }
+    start_boot();
+}
+
+void Processor::set_instance_machine(bool a5000, int simm_mb, bool save_global_default)
+{
+    const int norm_simm = normalize_simm_mb(simm_mb);
+    const bool prev_a5 = inst_a5000_.exchange(a5000);
+    const int prev_simm = inst_simm_.exchange(norm_simm);
+    const bool changed = (prev_a5 != a5000) || (prev_simm != norm_simm);
+    if (save_global_default) {
+        {
+            std::lock_guard<std::mutex> l(settings_m_);
+            settings_.a5000 = a5000;
+            if (norm_simm == 0 || norm_simm == 32 || norm_simm == 64 || norm_simm == 128)
+                settings_.simm = norm_simm;
+        }
+        save_settings();
+    }
+    if (changed) {
+        {
+            std::lock_guard<std::mutex> l(state_m_);
+            pending_state_.reset();
+            missing_state_file_.clear();
+            state_status_.missing_file_warn = false;
+            if (state_file_.isEmpty()) state_status_.state_file.clear();
+            if (!state_status_.missing_dir_warn) state_status_.note.clear();
+        }
+        ui_state_seq_++;
+        start_boot();
+    }
+}
+
+void Processor::set_state_threshold_mb(int mb)
+{
+    const int norm = normalize_state_threshold(mb);
+    state_threshold_mb_ = norm;
+    if (norm == kStateThresholdNever) {
+        ActiveStateClaims::global().release(this);
+        std::lock_guard<std::mutex> l(state_m_);
+        state_file_.clear();
+        missing_state_file_.clear();
+        state_status_.missing_dir_warn = false;
+        state_status_.missing_file_warn = false;
+        state_status_.state_file.clear();
+        state_status_.note.clear();
+    } else {
+        std::lock_guard<std::mutex> l(state_m_);
+        state_status_.missing_dir_warn = false;
+        if (!state_status_.missing_file_warn) state_status_.note.clear();
+    }
+}
+
+juce::String Processor::project_dir() const
+{
+    std::lock_guard<std::mutex> l(state_m_);
+    return project_dir_;
+}
+
+void Processor::set_project_dir(const juce::String& dir)
+{
+    std::lock_guard<std::mutex> l(state_m_);
+    if (dir != project_dir_) {
+        ActiveStateClaims::global().release(this);
+        project_dir_ = dir;
+        state_file_.clear();
+        state_status_.missing_dir_warn = false;
+        state_status_.state_file.clear();
+    }
+    if (missing_state_file_.isNotEmpty()) {
+        // Keep missing_state_file_ and missing_file_warn intact across Clear / wrong-folder attempts
+        // until explicitly recovered, dismissed, reset, or switched to Never.
+        state_status_.missing_file_warn = true;
+        state_status_.state_file = missing_state_file_;
+        const std::string sf = utf8(missing_state_file_);
+        const fs::path pdir = state_u8path(utf8(dir));
+        std::error_code ec;
+        const bool found = !pdir.empty() && is_safe_state_filename(sf)
+                        && fs::is_regular_file(pdir / state_u8path(sf), ec) && !ec;
+        if (found)
+            state_status_.note = "Found saved state " + missing_state_file_;
+        else if (dir.isEmpty())
+            state_status_.note = "Project directory not set for saved state " + missing_state_file_;
+        else
+            state_status_.note = "Saved state \"" + missing_state_file_ + "\" not found in selected folder";
+    } else {
+        state_status_.state_file = state_file_;
+        if (!state_status_.missing_dir_warn) state_status_.note.clear();
+    }
+}
+
+bool Processor::can_recover_missing_state() const
+{
+    juce::String dir, sf_str;
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        dir = project_dir_;
+        sf_str = missing_state_file_;
+    }
+    if (dir.isEmpty() || sf_str.isEmpty()) return false;
+    const std::string sf = utf8(sf_str);
+    const fs::path pdir = state_u8path(utf8(dir));
+    if (pdir.empty() || !is_safe_state_filename(sf)) return false;
+    std::error_code ec;
+    return fs::is_regular_file(pdir / state_u8path(sf), ec) && !ec;
+}
+
+juce::String Processor::missing_state_file() const
+{
+    std::lock_guard<std::mutex> l(state_m_);
+    return missing_state_file_;
+}
+
+void Processor::dismiss_missing_state()
+{
+    std::lock_guard<std::mutex> l(state_m_);
+    missing_state_file_.clear();
+    state_status_.missing_file_warn = false;
+    if (!state_status_.missing_dir_warn) state_status_.note.clear();
+}
+
+bool Processor::recover_missing_state()
+{
+    juce::String dir, sf_str;
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        dir = project_dir_;
+        sf_str = missing_state_file_;
+    }
+    const std::string sf = utf8(sf_str);
+    const fs::path pdir = state_u8path(utf8(dir));
+    if (pdir.empty() || !is_safe_state_filename(sf)) return false;
+    const fs::path full_path = pdir / state_u8path(sf);
+    std::vector<uint8_t> file_bytes;
+    std::string err;
+    if (!read_state_file_bounded(full_path, kMaxStateFileBytes, file_bytes, &err)) {
+        dismiss_missing_state();
+        note("Saved state file unreadable (" + juce::String::fromUTF8(err.c_str()) + ")");
+        return false;
+    }
+    std::shared_ptr<const std::vector<uint8_t>> raw_ptr;
+    a4000::StateInfo info;
+    if (!load_validated_snapshot(file_bytes.data(), file_bytes.size(), raw_ptr, info, err)) {
+        dismiss_missing_state();
+        note("Saved state file invalid (" + juce::String::fromUTF8(err.c_str()) + ")");
+        return false;
+    }
+    stop_engine();
+    ActiveStateClaims::global().release(this);
+    const bool claimed = ActiveStateClaims::global().claim(this, full_path);
+    inst_a5000_ = info.a5000;
+    inst_simm_ = int(info.sample_ram_mb);
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        pending_state_ = std::move(raw_ptr);
+        state_file_ = claimed ? sf_str : juce::String();
+        missing_state_file_.clear();
+        state_status_.missing_file_warn = false;
+        state_status_.missing_dir_warn = false;
+        state_status_.state_file = state_file_;
+        state_status_.note.clear();
+    }
+    ui_state_seq_++;
+    start_boot();
+    return true;
+}
+
+Processor::StateStatus Processor::state_status() const
+{
+    std::lock_guard<std::mutex> l(state_m_);
+    return state_status_;
+}
 
 juce::String Processor::status_text() const
 {
@@ -327,21 +561,99 @@ juce::String Processor::last_note() const
 
 // ---------------------------------------------------------------------------------------------------- the machine
 
-void Processor::stop_engine()
+int64_t Processor::active_window_ms() const noexcept
+{
+    const double r = std::max(8000.0, host_rate_.load(std::memory_order_acquire));
+    const int b = std::max(1, host_block_.load(std::memory_order_acquire));
+    const int64_t block_ms = int64_t(std::ceil(1000.0 * double(b) / r));
+    return std::max<int64_t>(150, 2 * block_ms + 40);
+}
+
+int64_t Processor::fade_wait_ms() const noexcept
+{
+    const double r = std::max(8000.0, host_rate_.load(std::memory_order_acquire));
+    const int b = std::max(1, host_block_.load(std::memory_order_acquire));
+    const int64_t block_ms = int64_t(std::ceil(1000.0 * double(b) / r));
+    return std::max<int64_t>(50, 2 * block_ms + 30);
+}
+
+Processor::RtFadeGuard::RtFadeGuard(Processor& p, bool enable) : proc(p)
+{
+    if (!enable) return;
+    const int64_t last_au = proc.last_block_ms_.load(std::memory_order_relaxed);
+    const bool rt_active = !proc.non_rt_.load(std::memory_order_acquire)
+                        && proc.status_.load(std::memory_order_relaxed) == Status::Running
+                        && !proc.rt_audio_quiet_.load(std::memory_order_acquire)
+                        && last_au > 0 && (now_ms() - last_au) < proc.active_window_ms();
+    if (!rt_active) return;
+    proc.rt_fade_refs_.fetch_add(1, std::memory_order_acq_rel);
+    armed = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(proc.fade_wait_ms());
+    while (!proc.rt_audio_quiet_.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+Processor::RtFadeGuard::~RtFadeGuard()
+{
+    if (armed) proc.rt_fade_refs_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void Processor::stop_engine(bool fade_live_audio)
 {
     boot_abort_ = true;
     if (boot_.joinable()) boot_.join();
     boot_abort_ = false;
     std::unique_ptr<Engine> old;
     {
+        RtFadeGuard fade_guard(*this, fade_live_audio);
         std::lock_guard<std::mutex> l(eng_m_);
         old = std::move(eng_);
     }
+    { std::lock_guard<std::mutex> l(commands_m_); commands_.clear(); }
+    { std::lock_guard<std::mutex> l(events_m_); events_.clear(); }
+    {
+        std::lock_guard<std::mutex> l(ed_m_);
+        ed_in_.clear();
+        if (ed_keys_state_.load(std::memory_order_relaxed) == 0) {
+            ed_keys_fail_ = "restarted";
+            ed_keys_state_.store(-1, std::memory_order_release);
+        }
+    }
+    loading_ = false;
+    ed_disk_id_ = -1;
+    Status running_cur = Status::Running;
+    status_.compare_exchange_strong(running_cur, Status::Idle);
     if (old && old->board) {
         floppy_back(*old, true, true);
         capture_eeprom(*old, true);
     }
     flush_eeprom(true);
+}
+
+void Processor::prepare_engine_buffers(Engine& e, double host_rate, int host_block)
+{
+    const double r = (std::isfinite(host_rate) && host_rate > 0.0) ? host_rate : 44100.0;
+    const size_t hb = size_t(std::max(1, host_block));
+    const size_t max_host = std::max<size_t>(4096, hb * 2);
+    const size_t max_44k = size_t(std::ceil(double(max_host) * double(a4000::Board::kSampleRate) / std::max(8000.0, r))) + 256;
+    e.adc.prepare(r);
+    e.fifo.reserve(2 * max_44k);
+    e.fifo_aux.reserve(a4000::Board::kAuxChannels * max_44k);
+    e.in_pcm.reserve(2 * max_44k);
+    if (e.in_l.size() < max_host) e.in_l.resize(max_host, 0.0f);
+    if (e.in_r.size() < max_host) e.in_r.resize(max_host, 0.0f);
+    if (e.ch.size() < 2 * max_44k) e.ch.resize(2 * max_44k, 0.0f);
+    if (e.scratch.size() < max_host) e.scratch.resize(max_host, 0.0f);
+    e.events.reserve(256);
+}
+
+void Processor::clear_engine_audio_queues(Engine& e)
+{
+    e.fifo.clear();
+    e.fifo_aux.clear();
+    for (auto& r : e.interp) r.reset();
+    for (auto& r : e.interp_aux) r.reset();
 }
 
 void Processor::start_boot()
@@ -354,16 +666,19 @@ void Processor::start_boot()
         out_.leds = 0;
         out_.lcd_seq++;
     }
+    Settings s = settings();
+    s.a5000 = active_a5000();
+    s.simm = active_simm();
     {
         std::lock_guard<std::mutex> l(media_m_);   // the folder drive is built here the first time
-        if (!media_.folder && settings().scsi_folder.isNotEmpty()) {
+        if (!media_.folder && s.scsi_folder.isNotEmpty()) {
             std::string msg;
-            media_.folder = make_folder_drive(utf8(settings().scsi_folder), msg, unsigned(settings().scsi_mb));
-            media_.folder_id = media_.folder ? settings().scsi_id : -1;
+            media_.folder = make_folder_drive(utf8(s.scsi_folder), msg, unsigned(s.scsi_mb));
+            media_.folder_id = media_.folder ? s.scsi_id : -1;
         }
     }
     status_ = Status::Booting;
-    boot_ = std::thread([this, s = settings(), gen] { boot_main(s, gen); });
+    boot_ = std::thread([this, s = std::move(s), gen] { boot_main(s, gen); });
 }
 
 void Processor::attach_media(Engine& e)
@@ -434,41 +749,120 @@ void Processor::boot_main(Settings s, uint64_t gen)
     if (master.empty()) { fail(Status::NeedFirmware, "No 0475mst1.pgm in " + s.fw_folder + ": SETTINGS"); return; }
 
     auto e = std::make_unique<Engine>();
+    prepare_engine_buffers(*e, host_rate_.load(std::memory_order_relaxed), host_block_.load(std::memory_order_relaxed));
     a4000::Options o;
     o.console_to_stdout = false;
     o.a5000 = s.a5000 && !slave.empty();
     settings_dir().createDirectory();
     o.eeprom_path = settings_dir().getChildFile(o.a5000 ? "a5000_settings.eep" : "a4000_settings.eep").getFullPathName().toStdString();
-    o.sample_ram_mb = unsigned(s.simm);
+    o.sample_ram_mb = unsigned(normalize_simm_mb(s.simm));
     o.fast_floppy = true;
     e->a5000 = o.a5000;
+    e->simm = int(o.sample_ram_mb);
+    e->gen = gen;
     e->board = std::make_unique<a4000::Board>(o);
     if (!e->board->load_app(master, mload)) { fail(Status::Failed, "The firmware image does not fit the flash"); return; }
     if (o.a5000 && !e->board->load_slave(slave, sload)) { fail(Status::Failed, "The slave firmware does not fit its flash"); return; }
     e->board->reset();
     open_internal();                                   // (the first boot makes INTERNAL: in this thread, not the host's)
     attach_media(*e);
-    if (s.a5000 && !o.a5000) note("A5000: 0475slv1.pgm is missing from the firmware folder: running as an A4000");
     { std::lock_guard<std::mutex> l(status_m_); status_msg_ = "Booting"; }
 
-    // the boot as fast as it goes (12 s of machine time), the panel shown as it comes up
-    if (s.turbo_boot) {
-        auto last = now_ms();
-        while (e->machine_s < 12.0 && !boot_abort_ && gen == gen_) {
-            run_slice(*e, 0.006, nullptr, nullptr);
-            if (now_ms() - last > 33) { last = now_ms(); publish(*e, true); }
+    std::shared_ptr<const std::vector<uint8_t>> local_pending;
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        local_pending = pending_state_;
+    }
+    bool restored = false;
+    bool skip_noted = false;
+    if (local_pending && !local_pending->empty()) {
+        std::string err;
+        if (e->board->load_state(local_pending->data(), local_pending->size(), &err)) {
+            restored = true;
+            e->restored = true;
+            // Flush stale host A/D audio input and unread serial/MIDI streams saved mid-session.
+            e->board->clear_host_inputs();
+            for (int r = 0; r < 3; ++r)
+                for (int b = 0; b < 8; ++b)
+                    e->board->set_key(r, b, false);
+            // Release any MIDI notes or sustain pedals held when the snapshot was saved (CC 64=0, CC 123=0 on ch 1-16).
+            std::string release_midi;
+            release_midi.reserve(16 * 6);
+            for (int ch = 0; ch < 16; ++ch) {
+                release_midi.push_back(char(0xB0 | ch));
+                release_midi.push_back(char(64));
+                release_midi.push_back(char(0));
+                release_midi.push_back(char(0xB0 | ch));
+                release_midi.push_back(char(123));
+                release_midi.push_back(char(0));
+            }
+            e->board->set_midi_speed(8);
+            e->board->serial_input(release_midi, 0);
+            if (o.a5000) e->board->serial_input(release_midi, 1);
+            e->board->run_cycles(uint64_t(kCpuHz * 0.015));
+            e->board->set_midi_speed(1);
+            e->board->clear_host_inputs();
+            e->board->set_output_mutes(dac_model_.load());
+            while (e->board->audio_take(e->pcm.data(), 4096, e->pcm_aux.data())) {}
+            e->machine_s = double(e->board->cycles()) / kCpuHz;
+            e->enc_next = e->machine_s;
+            e->disk_seen = e->board->disk_bytes();
+            e->eeprom_seen = e->board->eeprom_writes();
+            e->aieb1_on = multi_out.load();
+            e->board->set_aieb1(e->aieb1_on ? &e->aieb1 : nullptr);
+            e->board->set_aux_out(e->aieb1_on);
+            publish(*e, true);
+        } else {
+            {
+                std::lock_guard<std::mutex> l(state_m_);
+                if (pending_state_ == local_pending) pending_state_.reset();
+            }
+            local_pending.reset();
+            const juce::String reason = juce::String::fromUTF8(err.c_str());
+            if (s.a5000 && !o.a5000)
+                note("Saved A5000 state skipped (0475slv1.pgm missing; " + reason + "): cold booting as A4000");
+            else
+                note("Saved state skipped (" + reason + "): cold booting");
+            skip_noted = true;
+        }
+    }
+
+    if (!restored) {
+        if (s.a5000 && !o.a5000 && !skip_noted)
+            note("A5000: 0475slv1.pgm is missing from the firmware folder: running as an A4000");
+        // the boot as fast as it goes (12 s of machine time), the panel shown as it comes up
+        if (s.turbo_boot) {
+            auto last = now_ms();
+            while (e->machine_s < 12.0 && !boot_abort_ && gen == gen_) {
+                run_slice(*e, 0.006, nullptr, nullptr);
+                if (now_ms() - last > 33) { last = now_ms(); publish(*e, true); }
+            }
         }
     }
     if (boot_abort_ || gen != gen_) return;
-    capture_eeprom(*e, false);
-    while (e->board->audio_take(e->pcm.data(), 4096)) {}   // the boot's sound is not played
-    {
-        std::lock_guard<std::mutex> l(eng_m_);
-        eng_ = std::move(e);
+    if (!restored) {
+        capture_eeprom(*e, false);
+        while (e->board->audio_take(e->pcm.data(), 4096)) {}   // the boot's sound is not played
+    }
+    // Re-prepare buffers off-RT against the latest prepareToPlay() rate/block before publishing eng_.
+    for (;;) {
+        const double hr = host_rate_.load(std::memory_order_acquire);
+        const int hb = host_block_.load(std::memory_order_acquire);
+        prepare_engine_buffers(*e, hr, hb);
+        std::unique_lock<std::mutex> l(eng_m_);
+        if (host_rate_.load(std::memory_order_acquire) == hr && host_block_.load(std::memory_order_acquire) == hb) {
+            eng_ = std::move(e);
+            break;
+        }
+    }
+    // Clear pending_state_ ONLY after eng_ is published under eng_m_ so getStateInformation() has no TOCTOU gap.
+    if (local_pending) {
+        std::lock_guard<std::mutex> l(state_m_);
+        if (pending_state_ == local_pending) pending_state_.reset();
     }
     { std::lock_guard<std::mutex> l(status_m_); status_msg_.clear(); }
     a5000_ = o.a5000;
-    if (log) std::fprintf(stderr, "A-Series: running (%s, %d MB samples)\n", o.a5000 ? "A5000" : "A4000", s.simm);
+    if (log) std::fprintf(stderr, "A-Series: %s (%s, %d MB samples)\n", restored ? "restored" : "running", o.a5000 ? "A5000" : "A4000", s.simm);
     status_ = Status::Running;
 }
 
@@ -569,7 +963,7 @@ void Processor::publish(Engine& e, bool force)
 void Processor::floppy_back(Engine& e, bool force, bool sync)
 {
     const juce::File file = e.floppy_target;
-    if (file == juce::File() || !e.board->disk_dirty() || !(settings().writeback || e.floppy_made)) return;
+    if (file == juce::File() || !e.board->disk_dirty() || !(writeback_.load(std::memory_order_relaxed) || e.floppy_made)) return;
     if (!force && e.board->fdc_control() & 0x30) return;      // still busy
     std::vector<uint8_t> data = e.board->disk_image();
     e.board->disk_clean();
@@ -626,13 +1020,44 @@ void Processor::flush_eeprom(bool force)
 
 // ---------------------------------------------------------------------------------------------------- audio
 
-void Processor::prepareToPlay(double sampleRate, int)
+void Processor::setNonRealtime(bool isNonRealtime) noexcept
 {
-    host_rate_ = sampleRate > 0 ? sampleRate : 44100;
-    dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, host_rate_, kDacChannels);   // (once per rate: ~0.1 s)
+    juce::AudioProcessor::setNonRealtime(isNonRealtime);
+    non_rt_.store(isNonRealtime, std::memory_order_release);
 }
 
-void Processor::releaseResources() {}
+void Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
+{
+    non_rt_.store(isNonRealtime(), std::memory_order_release);
+    const double r = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 44100.0;
+    const int b = std::max(1, samplesPerBlock);
+    host_rate_.store(r, std::memory_order_release);
+    host_block_.store(b, std::memory_order_release);
+    dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, r, kDacChannels);   // (once per rate: ~0.1 s)
+    dac_.reset();
+    fader_.reset_muted();
+    bypass_flush_ = false;
+    rt_audio_quiet_.store(true, std::memory_order_release);
+    rt_midi_ring_.clear();
+    const size_t max_host = std::max<size_t>(4096, size_t(b) * 2);
+    const size_t max_44k = size_t(std::ceil(double(max_host) * double(a4000::Board::kSampleRate) / std::max(8000.0, r))) + 256;
+    if (dac_in_.size() < max_44k * kDacChannels) dac_in_.resize(max_44k * kDacChannels, 0.0f);
+    std::lock_guard<std::mutex> l(eng_m_);
+    if (eng_) {
+        prepare_engine_buffers(*eng_, r, b);
+        clear_engine_audio_queues(*eng_);
+    }
+}
+
+void Processor::releaseResources()
+{
+    fader_.reset_muted();
+    bypass_flush_ = false;
+    rt_audio_quiet_.store(true, std::memory_order_release);
+    dac_.reset();
+    std::lock_guard<std::mutex> l(eng_m_);
+    if (eng_) clear_engine_audio_queues(*eng_);
+}
 
 bool Processor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
@@ -682,9 +1107,10 @@ void Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::Mid
     }
 #endif
     midi.clear();
-    au_last_[0] = au_last_[1] = 0.0f;
-    au_hold_until_ = 0;
-    au_quiet_ = true;
+    dac_.reset();
+    fader_.enter_bypass();
+    bypass_flush_ = true;
+    rt_audio_quiet_.store(true, std::memory_order_release);
 }
 
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -694,70 +1120,161 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     const int n = buffer.getNumSamples();
     const int nch = buffer.getNumChannels();
     if (n <= 0 || nch <= 0) { buffer.clear(); midi.clear(); return; }
-    const int ramp = std::max(1, int(host_rate_ * 0.005));   // 5 ms each way
-    // A block with no sound (the machine loading or busy elsewhere): the sound fades out from its last sample instead of stopping
-    // at once, and comes back with a fade-in from where it starts again (a click each way otherwise)
-    auto silent = [&] {
-        au_hold_until_ = now_ms() + 60;               // (and stays quiet a moment: an editor job is often several fast stretches)
-        if (!au_quiet_) {
-            au_quiet_ = true;
-            for (int c = 0; c < nch; c++) {
-                float* out = buffer.getWritePointer(c);
-                const float v = au_last_[std::min(c, 1)];
-                for (int i = 0; i < std::min(n, ramp); i++) out[i] = v * (0.5f + 0.5f * std::cos(3.14159265f * float(i + 1) / float(ramp)));
-            }
-            au_last_[0] = au_last_[1] = 0;
+    const double hr = host_rate_.load(std::memory_order_relaxed);
+    const bool non_rt = isNonRealtime();
+    non_rt_.store(non_rt, std::memory_order_release);
+
+    auto aux_dst = [&](int c) -> float* {
+        const int bus = 1 + c / 2;
+        if (bus < getBusCount(false) && getBus(false, bus)->isEnabled() && (c % 2) < getChannelCountOfBus(false, bus)) {
+            const int idx = getChannelIndexInProcessBlockBuffer(false, bus, c % 2);
+            if (idx >= 0 && idx < nch) return buffer.getWritePointer(idx);
+        }
+        return nullptr;
+    };
+    float* out_ch[kDacChannels] = {};
+    // Bind write pointers AFTER buffer.clear() so JUCE's AudioBuffer::isClear flag is reset before writing audio
+    // (otherwise getMagnitude() returns 0 and VST3 hosts can treat the output bus as kSilent).
+    auto bind_out_ch = [&] {
+        for (int c = 0; c < kDacChannels; ++c)
+            out_ch[c] = c < 2 ? (c < nch ? buffer.getWritePointer(c) : nullptr) : aux_dst(c - 2);
+    };
+
+    auto stash_midi = [&] {
+        for (const auto m : midi) {
+            const auto msg = m.getMessage();
+            if (msg.getRawDataSize() > 0)
+                rt_midi_ring_.push(msg.getRawData(), size_t(msg.getRawDataSize()));
         }
     };
-    std::unique_lock<std::mutex> lock(eng_m_, std::try_to_lock);
-    if (!lock.owns_lock() || !eng_) { buffer.clear(); midi.clear(); silent(); return; }
+
+    // Offline bounce / freeze: wait deterministically for an in-flight restore/boot instead of dropping bar 1.
+    if (non_rt && status_.load(std::memory_order_acquire) == Status::Booting) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (status_.load(std::memory_order_acquire) == Status::Booting
+               && !boot_abort_.load(std::memory_order_relaxed)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        last_block_ms_ = now_ms();
+    }
+
+    std::unique_lock<std::mutex> lock = non_rt
+        ? std::unique_lock<std::mutex>(eng_m_)
+        : std::unique_lock<std::mutex>(eng_m_, std::try_to_lock);
+    if (!lock.owns_lock() || !eng_) {
+        if (!lock.owns_lock() && status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
+        buffer.clear();
+        midi.clear();
+        bind_out_ch();
+        fader_.write_silent_block(out_ch, n, hr);
+        rt_audio_quiet_.store(fader_.is_quiet_for_pause(hr), std::memory_order_release);
+        return;
+    }
+
+    // Graceful fade handshake: fade out real running audio over 15 ms to exact 0.0f before getStateInformation/stop_engine locks eng_m_.
+    const bool fade_req = !non_rt && rt_fade_refs_.load(std::memory_order_acquire) > 0;
+    if (fade_req && fader_.is_quiet_for_pause(hr)) {
+        if (status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
+        buffer.clear();
+        midi.clear();
+        bind_out_ch();
+        fader_.write_silent_block(out_ch, n, hr);
+        rt_audio_quiet_.store(true, std::memory_order_release);
+        return;
+    }
+
     Engine& e = *eng_;
+    if (bypass_flush_) {
+        clear_engine_audio_queues(e);
+        bypass_flush_ = false;
+    }
+    const bool eng_switched = (au_eng_gen_ != 0 && au_eng_gen_ != e.gen);
+    const bool eng_transition = eng_switched || (au_eng_gen_ == 0 && e.restored);
+    if (au_eng_gen_ != e.gen) {
+        rt_midi_ring_.clear();
+        au_eng_gen_ = e.gen;
+    }
     apply_inputs(e);
     // AUDIO IN: the host's input, to the board's A/D converter at 44.1 kHz.  Read before buffer.clear(): input and output share buffer.
     if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
         const int ic = getChannelCountOfBus(true, 0);
         if (ic > 0 && ic <= nch) {
             auto ib = getBusBuffer(buffer, true, 0);
-            if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
+            if (std::fabs(e.adc.rate() - hr) > 1e-6) e.adc.prepare(hr);
             const float* l = ib.getReadPointer(0);
             const float* r = ic > 1 ? ib.getReadPointer(1) : l;
             e.in_pcm.clear();
-            e.adc.process(l, r, n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
+            const double raw_rv = rec_vol.load();
+            const double rv = std::isfinite(raw_rv) ? std::clamp(raw_rv, 0.0, 1.0) : 0.5;
+            const float rec_gain = float(std::min(2.0, 2.0 * rv));   // REC VOL: unity at its default, 12 o'clock
+            const int chunk_cap = int(std::min(e.in_l.size(), e.in_r.size()));
+            if (chunk_cap > 0) {
+                for (int off = 0; off < n; off += chunk_cap) {
+                    const int k = std::min(chunk_cap, n - off);
+                    for (int i = 0; i < k; ++i) {
+                        e.in_l[size_t(i)] = std::isfinite(l[off + i]) ? l[off + i] : 0.0f;
+                        e.in_r[size_t(i)] = std::isfinite(r[off + i]) ? r[off + i] : 0.0f;
+                    }
+                    e.adc.process(e.in_l.data(), e.in_r.data(), k, rec_gain, e.in_pcm);
+                }
+            } else {
+                e.adc.process(l, r, n, rec_gain, e.in_pcm);
+            }
             if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
         }
     } else if (e.adc.rate() > 0) e.adc.reset();         // (off: starts clean when it is routed again)
     buffer.clear();
-    // MIDI IN: the host's events, in order, each at its own sample of the block (below)
+    bind_out_ch();
+    // MIDI IN: drain any events buffered while eng_m_ was contended, then this block's events in sample order
     std::vector<std::pair<int, std::string>>& events = e.events;
     events.clear();
     int enc_d[EncMidi::kEnc] = {};
+    auto accept_midi = [&](int pos, const uint8_t* raw, int len) {
+        if (len <= 0) return;
+        if (len >= 3 && (raw[0] & 0xF0) == 0xB0
+            && enc_midi.process(int(raw[0] & 0x0F), int(raw[1] & 0x7F), int(raw[2] & 0x7F), enc_d))
+            return;
+        const int st = raw[0] & 0xF0;                  // (the keys held, for the editor's keyboard)
+        if (len >= 3 && (st == 0x90 || st == 0x80)) note_seen(raw[1] & 0x7F, st == 0x90 && raw[2] > 0);
+        else if (len >= 3 && st == 0xB0 && (raw[1] == 120 || raw[1] == 123)) for (auto& w : notes_) w = 0;
+        events.emplace_back(pos, std::string(reinterpret_cast<const char*>(raw), size_t(len)));
+    };
+    RtMidiRing::Msg queued_midi;
+    while (rt_midi_ring_.pop(queued_midi))
+        accept_midi(0, queued_midi.data, int(queued_midi.len));
     for (const auto m : midi) {
         const auto msg = m.getMessage();
-        // a controller learned by an encoder (or being learned) turns it and does not reach the sampler
-        if (msg.isController() && enc_midi.process(msg.getChannel() - 1, msg.getControllerNumber(), msg.getControllerValue(), enc_d)) continue;
-        if (msg.isNoteOnOrOff()) note_seen(msg.getNoteNumber(), msg.isNoteOn());
-        else if (msg.isAllNotesOff() || msg.isAllSoundOff()) for (auto& w : notes_) w = 0;
         if (msg.isSysEx() || msg.getRawDataSize() > 0)
-            events.emplace_back(m.samplePosition, std::string(reinterpret_cast<const char*>(msg.getRawData()), size_t(msg.getRawDataSize())));
+            accept_midi(m.samplePosition, msg.getRawData(), msg.getRawDataSize());
     }
     for (int i = 0; i < EncMidi::kEnc; i++) e.enc_q[i] += enc_d[i];
     midi.clear();
-    if (fast_now(e)) {                                 // loading: the keeper thread runs the machine ahead; silence meanwhile
+    const bool fast_req = !non_rt && want_fast(e);
+    if (fast_req && fader_.is_quiet_for_pause(hr)) {     // already faded to silence: keeper runs the machine ahead
+        if (!loading_.load(std::memory_order_relaxed)) {
+            e.board->set_fast(true);
+            loading_.store(true, std::memory_order_release);
+        }
         for (const auto& ev : events) e.board->serial_input(ev.second, 0);
-        silent();
+        fader_.write_silent_block(out_ch, n, hr);
+        fader_.set_hold(int(std::lround(hr * 0.060)));
+        rt_audio_quiet_.store(true, std::memory_order_release);
         return;
     }
-    const bool held = au_quiet_ && now_ms() < au_hold_until_;   // (rendered, not heard)
-    if (au_quiet_ && !held) { au_quiet_ = false; au_fade_in_ = ramp; au_fade_wait_ = true; }
-    if (multi_out.load() != e.aieb1_on) {             // Multiple Audio Out turned on or off: the board in or out
+    if (!fast_req && loading_.load(std::memory_order_relaxed)) {
+        e.board->set_fast(false);
+        loading_.store(false, std::memory_order_release);
+    }
+    if (non_rt) fader_.clear_hold();
+    if (multi_out.load() != e.aieb1_on) {              // Multiple Audio Out turned on or off: the board in or out
         e.aieb1_on = multi_out.load();
         e.board->set_aieb1(e.aieb1_on ? &e.aieb1 : nullptr);
-        e.board->set_aux_out(e.aieb1_on);             // (off: ASSIGNABLE OUT L/R is mixed into the main pair)
+        e.board->set_aux_out(e.aieb1_on);              // (off: ASSIGNABLE OUT L/R is mixed into the main pair)
     }
     // Run the machine until the resampler has what this block needs, and no further (what is rendered ahead is heard that much
     // later); each MIDI event goes in when the machine has rendered up to the event's sample, so a note sounds the sampler's own
     // time after its place in the block, wherever that is (and not all at the block's start, up to a block early or late).
-    const double ratio = double(a4000::Board::kSampleRate) / host_rate_;
+    const double ratio = double(a4000::Board::kSampleRate) / hr;
     auto render_to = [&](int frames) {
         while (int(e.fifo.size() / 2) < frames) {
             const int missing = frames - int(e.fifo.size() / 2);
@@ -774,7 +1291,8 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     floppy_back(e, false);
     capture_eeprom(e, false);
     // 44.1 kHz -> the host's rate: the output DAC model (DacModel.h, Settings::dac_model) or the plain 4-point resampler
-    const double v = master_vol.load();
+    const double raw_v = master_vol.load();
+    const double v = std::isfinite(raw_v) ? std::clamp(raw_v, 0.0, 1.0) : 0.7;
     const float gain = float(std::min(1.0, 2 * v * v));
     const int avail = int(e.fifo.size() / 2);
     std::vector<float>& ch = e.ch;
@@ -782,73 +1300,56 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     constexpr int na = a4000::Board::kAuxChannels;
     if (int(e.fifo_aux.size()) < avail * na) e.fifo_aux.resize(size_t(avail) * na, 0.0f);
     if (e.scratch.size() < size_t(n)) e.scratch.resize(size_t(n));
-    // Multiple Audio Out: the AIEB1's pairs on buses 1-4 and ASSIGNABLE OUT L/R on bus 5 (when the host has them on), resampled as
-    // the main pair; a pair the host has off is computed for nothing (or into a scratch buffer), so its resampler stays in step.
-    // MASTER VOLUME does not act on them (as on the unit).
-    auto aux_dst = [&](int c) -> float* {
-        const int bus = 1 + c / 2;
-        if (bus < getBusCount(false) && getBus(false, bus)->isEnabled()) {
-            auto ab = getBusBuffer(buffer, false, bus);
-            if (c % 2 < ab.getNumChannels()) return ab.getWritePointer(c % 2);
-        }
-        return nullptr;
-    };
+    // Pre-DAC sounding-start check on first 2 board frames (44.1 kHz): immune to DacModel's 30-frame FIR delay
+    // while leaving idle-at-rest Bar-1 attack transients (which arrive >= 42 frames after MIDI Note-On) untouched.
+    bool pre_dac_sounding = false;
+    const int probe_frames = std::min(avail, 2);
+    for (int f = 0; f < probe_frames && !pre_dac_sounding; ++f) {
+        if (std::fabs(e.fifo[size_t(2 * f)] * gain) > AudioFader<kDacChannels>::kSignalThresh
+            || std::fabs(e.fifo[size_t(2 * f + 1)] * gain) > AudioFader<kDacChannels>::kSignalThresh)
+            pre_dac_sounding = true;
+        for (int c = 0; c < na && !pre_dac_sounding; ++c)
+            if (out_ch[2 + c] && std::fabs(e.fifo_aux[size_t(na * f + c)]) > AudioFader<kDacChannels>::kSignalThresh)
+                pre_dac_sounding = true;
+    }
     const bool dac = dac_model_.load();
     e.board->set_output_mutes(dac);
     int used = 0;
     if (dac) {
         if (!dac_.ready() || std::fabs(dac_.ratio() - ratio) > 1e-9)   // (a host that never called prepareToPlay with this rate)
-            dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, host_rate_, kDacChannels);
-        if (!dac_was_on_ || dac_eng_ != &e) { dac_.reset(); dac_eng_ = &e; }
+            dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, hr, kDacChannels);
+        if (!dac_was_on_ || dac_gen_ != e.gen) { dac_.reset(); dac_gen_ = e.gen; }
         if (dac_in_.size() < size_t(avail) * kDacChannels) dac_in_.resize(size_t(avail) * kDacChannels * 2);
         const float* in[kDacChannels];
-        float* outp[kDacChannels];
         for (int c = 0; c < kDacChannels; c++) {
             float* d = dac_in_.data() + size_t(c) * size_t(avail);
             if (c < 2) for (int i = 0; i < avail; i++) d[i] = e.fifo[size_t(2 * i + c)];
             else for (int i = 0; i < avail; i++) d[i] = e.fifo_aux[size_t(na * i + c - 2)];
             in[c] = d;
-            outp[c] = c < 2 ? (c < nch ? buffer.getWritePointer(c) : nullptr) : aux_dst(c - 2);
         }
-        used = dac_.process(in, avail, outp, n);
-        for (int c = 0; c < std::min(2, nch); c++) juce::FloatVectorOperations::multiply(buffer.getWritePointer(c), gain, n);
-        if (held)
-            for (int c = 0; c < na; c++) if (outp[2 + c]) juce::FloatVectorOperations::clear(outp[2 + c], n);
+        used = dac_.process(in, avail, out_ch, n);
+        for (int c = 0; c < 2; c++) if (out_ch[c]) juce::FloatVectorOperations::multiply(out_ch[c], gain, n);
         for (auto& r : e.interp) r.reset();            // (ready for a switch back)
         for (auto& r : e.interp_aux) r.reset();
     } else {
         for (int c = 0; c < 2; c++) {
             for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo[size_t(2 * i + c)];
-            float* out = buffer.getWritePointer(std::min(c, nch - 1));
+            float* out = out_ch[c] ? out_ch[c] : e.scratch.data();
             used = e.interp[c].process(ratio, ch.data(), out, n, avail, 0);
-            juce::FloatVectorOperations::multiply(out, gain, n);
+            if (out_ch[c]) juce::FloatVectorOperations::multiply(out_ch[c], gain, n);
         }
         for (int c = 0; c < na; c++) {
-            float* dst = aux_dst(c);
+            float* dst = out_ch[2 + c];
             for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo_aux[size_t(na * i + c)];
             e.interp_aux[c].process(ratio, ch.data(), dst ? dst : e.scratch.data(), n, avail, 0);
-            if (dst && held) juce::FloatVectorOperations::clear(dst, n);
         }
     }
     dac_was_on_ = dac;
     e.fifo_aux.erase(e.fifo_aux.begin(), e.fifo_aux.begin() + na * std::min(used, avail));
-    if (held) buffer.clear();
-    else if (au_fade_in_ > 0) {                        // back in, from where the sound starts again (the first samples are silent)
-        float* lo = buffer.getWritePointer(0);
-        float* ro = buffer.getWritePointer(std::min(1, nch - 1));
-        for (int i = 0; i < n && au_fade_in_ > 0; i++) {
-            if (au_fade_wait_) {
-                if (std::fabs(lo[i]) < 3e-4f && std::fabs(ro[i]) < 3e-4f) { lo[i] = ro[i] = 0; continue; }
-                au_fade_wait_ = false;
-            }
-            const float g = 0.5f - 0.5f * std::cos(3.14159265f * float(ramp - au_fade_in_) / float(ramp));
-            lo[i] *= g;
-            if (ro != lo) ro[i] *= g;
-            au_fade_in_--;
-        }
-    }
+    const bool want_fade_out = fade_req || fast_req;
+    fader_.apply_running_block(out_ch, n, hr, want_fade_out, eng_transition, pre_dac_sounding);
+    rt_audio_quiet_.store(fader_.is_quiet_for_pause(hr), std::memory_order_release);
     for (int c = 0; c < std::min(2, nch); c++) {
-        au_last_[c] = buffer.getReadPointer(c)[n - 1];
         const float pk = buffer.getMagnitude(c, 0, n);
         if (pk > peak_[size_t(c)].load()) peak_[size_t(c)] = pk;
         if (pk > 0.0003f) loud_ms_ = now_ms();         // (-70 dB)
@@ -856,14 +1357,20 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     e.fifo.erase(e.fifo.begin(), e.fifo.begin() + 2 * std::min(used, avail));
 }
 
+bool Processor::want_fast(const Engine& e) const noexcept
+{
+    return fast_load_.load(std::memory_order_relaxed)
+        && (e.machine_s < e.disk_until || turbo_req_.load(std::memory_order_relaxed) > 0);
+}
+
 // Fast loading (Settings::fast_load): while a disk moves data (0.3 s of machine time after its last byte) or the editor transfers,
 // the machine runs as fast as the host lets it, here, and the sound pauses.  A load is mostly the firmware waiting for its next
 // timer tick (the board skips those waits: Options::idle_skip), so it goes many times faster than in real time.
 bool Processor::fast_now(Engine& e)
 {
-    const bool f = settings().fast_load && (e.machine_s < e.disk_until || turbo_req_.load() > 0);
-    if (f != loading_.load()) e.board->set_fast(f);   // (the effects DSP rests while the sound is dropped)
-    loading_ = f;
+    const bool f = want_fast(e);
+    if (f != loading_.load(std::memory_order_relaxed)) e.board->set_fast(f);   // (the effects DSP rests while the sound is dropped)
+    loading_.store(f, std::memory_order_release);
     return f;
 }
 
@@ -873,14 +1380,16 @@ void Processor::keeper_main()
     auto last_wb = now_ms();
     while (!keeper_quit_) {
         bool fast = false;
-        // (the lock only while loading: the audio thread's try_lock must not find it taken, or its block is silent)
-        if (loading_.load() || turbo_req_.load() > 0) {
+        // Never step the emulated machine on wall-clock time during offline bounces (keeps offline renders deterministic),
+        // and let live audio finish its 15 ms fade-out before taking eng_m_ for turbo/fast loads.
+        const bool rt_quiet = rt_audio_quiet_.load(std::memory_order_acquire) || (now_ms() - last_block_ms_.load() > active_window_ms());
+        if (!non_rt_.load(std::memory_order_acquire) && rt_quiet && (loading_.load(std::memory_order_acquire) || turbo_req_.load(std::memory_order_relaxed) > 0)) {
             std::unique_lock<std::mutex> l(eng_m_, std::try_to_lock);
             if (l.owns_lock() && eng_ && fast_now(*eng_)) {
                 fast = true;
                 const double t0 = now_ms();
                 apply_inputs(*eng_);
-                while (now_ms() - t0 < 8 && fast_now(*eng_)) run_slice(*eng_, 0.006, nullptr, nullptr);   // (8 ms at a time: the lock is let go)
+                while (now_ms() - t0 < 8 && !non_rt_.load(std::memory_order_acquire) && fast_now(*eng_)) run_slice(*eng_, 0.006, nullptr, nullptr);   // (8 ms at a time: the lock is let go)
                 publish(*eng_, false);
                 floppy_back(*eng_, false);
                 capture_eeprom(*eng_, false);
@@ -888,7 +1397,7 @@ void Processor::keeper_main()
         }
         if (fast) { std::this_thread::yield(); continue; }
         std::this_thread::sleep_for(std::chrono::milliseconds(6));
-        if (now_ms() - last_block_ms_.load() > 150) {
+        if (!non_rt_.load(std::memory_order_acquire) && now_ms() - last_block_ms_.load() > active_window_ms()) {
             std::unique_lock<std::mutex> l(eng_m_, std::try_to_lock);
             if (l.owns_lock() && eng_) {
                 apply_inputs(*eng_);
@@ -995,6 +1504,20 @@ juce::File Processor::floppy_file() const
     return media_.floppy.empty() ? juce::File() : media_.floppy_file;
 }
 
+// The firmware lists the SCSI bus once: the first time a DISK page asks (a scan of ids 0-7 and an INQUIRY of each target, about 5 s of
+// machine time), after which a word at 0x16B1A88 stays 1 ("scanned") and DISK-Disk / PgmLoad / SmpLoad answer from the list it made.  A CD
+// (or a disk) put on the bus after that stayed out of the list until the machine was reset.  A unit's bus is not hot-plugged, so there is
+// no firmware route for it; clearing the word is what the page's own reset does (the code at 0x15D2CA), and the next time a DISK page
+// is entered or redrawn the firmware scans the bus again and takes the list from what is there.  Firmware V2 (0475mst1) only: the three
+// code words that address the flag are checked, as the Bulk Protect byte's are.
+void scsi_rescan(a4000::Board& b)
+{
+    constexpr uint32_t kScanned = 0x016B1A88u;
+    if (b.read32(0x15D378) != kScanned || b.read32(0x15D52C) != kScanned || b.read32(0x15D6C8) != kScanned) return;
+    b.write8(kScanned, 0);
+    b.write8(kScanned + 1, 0);
+}
+
 // ---- SCSI 0 (a hard-disk image) and 4 (a CD-ROM image): what the A4000 writes to a hard disk goes into its file at once
 juce::String Processor::mount_hd(const juce::File& f)
 {
@@ -1009,6 +1532,7 @@ juce::String Processor::mount_hd(const juce::File& f)
         e.board->detach_scsi(kHdId);
         e.board->attach_scsi_host(kHdId, file->size, [file](uint64_t o, uint8_t* d, size_t n) { file->read(o, d, n); }, false,
                                   [file](uint64_t o, const uint8_t* q, size_t n) { file->write(o, q, n); });
+        scsi_rescan(*e.board);
     });
     return f.getFileName() + ": HARD DISK, SCSI 0" + (file->writable ? juce::String() : juce::String(" (read-only file: saves are lost)"));
 }
@@ -1026,6 +1550,7 @@ juce::String Processor::mount_cd(const juce::File& f)
     queue([img](Engine& e) {
         e.board->detach_scsi(kCdId);
         e.board->attach_scsi_cd(kCdId, img);
+        scsi_rescan(*e.board);
     });
     return f.getFileName() + ": CD-ROM, SCSI 4";
 }
@@ -1040,7 +1565,7 @@ juce::String Processor::unmount(int id)
         else return {};
     }
     if (was.isEmpty()) return "SCSI " + juce::String(id) + " is empty";
-    queue([id](Engine& e) { e.board->detach_scsi(id); });
+    queue([id](Engine& e) { e.board->detach_scsi(id); scsi_rescan(*e.board); });
     return was + " out";
 }
 
@@ -1169,29 +1694,33 @@ void Processor::release_internal()
     internal_lock_.reset();
 }
 
-// a project's INTERNAL: the one it had (so two instances in a project keep theirs), if it is free
-void Processor::use_internal(int n)
+// a project's INTERNAL: claim slot n now; the file itself is opened/created on boot_main()'s background thread
+void Processor::select_internal(int n)
 {
+    bool changed = false;
     {
         std::lock_guard<std::mutex> g(g_internal_m);
-        if (n == internal_n_ || !take_internal(n)) return;
+        if (n != internal_n_ && take_internal(n)) changed = true;
     }
-    open_internal();
-    std::shared_ptr<ImageFile> file;
-    { std::lock_guard<std::mutex> l(media_m_); file = media_.internal; }
-    queue([file](Engine& e) {
-        e.board->detach_scsi(kInternalId);
-        if (file)
-            e.board->attach_scsi_host(kInternalId, file->size, [file](uint64_t o, uint8_t* d, size_t n) { file->read(o, d, n); }, false,
-                                      [file](uint64_t o, const uint8_t* q, size_t n) { file->write(o, q, n); });
-    });
+    if (changed) {
+        std::lock_guard<std::mutex> l(media_m_);
+        media_.internal.reset();
+        media_.internal_path = juce::File();
+        media_.internal_err.clear();
+    }
 }
 
 void Processor::open_internal()
 {
     std::lock_guard<std::mutex> g(g_internal_m);
     for (int n = 1; n < 64 && internal_n_ == 0; n++) take_internal(n);
-    if (internal_n_ == 0) { std::lock_guard<std::mutex> l(media_m_); media_.internal_err = "no INTERNAL disk free"; return; }
+    if (internal_n_ == 0) {
+        std::lock_guard<std::mutex> l(media_m_);
+        media_.internal.reset();
+        media_.internal_path = juce::File();
+        media_.internal_err = "no INTERNAL disk free";
+        return;
+    }
     const juce::File f = settings_dir().getChildFile(internal_n_ == 1 ? "INTERNAL.hds" : "INTERNAL " + juce::String(internal_n_) + ".hds");
     {
         std::lock_guard<std::mutex> l(media_m_);
@@ -1200,11 +1729,19 @@ void Processor::open_internal()
     std::string err;
     if (!f.existsAsFile()) {
         const unsigned mb = settings().scsi_mb > 0 ? unsigned(settings().scsi_mb) : 256u;
-        if (!make_internal(path_of(f), mb, err)) { std::lock_guard<std::mutex> l(media_m_); media_.internal_err = juce::String(err); return; }
+        if (!make_internal(path_of(f), mb, err)) {
+            std::lock_guard<std::mutex> l(media_m_);
+            media_.internal.reset();
+            media_.internal_path = juce::File();
+            media_.internal_err = juce::String(err);
+            return;
+        }
     }
     auto file = std::make_shared<ImageFile>();
     if (!file->open(path_of(f), true) || !file->writable) {
         std::lock_guard<std::mutex> l(media_m_);
+        media_.internal.reset();
+        media_.internal_path = juce::File();
         media_.internal_err = "cannot open " + f.getFullPathName();
         return;
     }
@@ -1295,10 +1832,154 @@ juce::String Processor::folder_writeback_now()
 
 // ---------------------------------------------------------------------------------------------------- project state
 
+bool Processor::is_valid_plugin_state(const a4000::StateInfo& info, std::string* err)
+{
+    auto fail = [&](const std::string& why) { if (err) *err = why; return false; };
+    if (info.cpu_hz != 28000000u) return fail("saved with an unsupported CPU clock");
+    if (info.dip != 0x0Cu) return fail("saved with unsupported DIP switch settings");
+    if (info.a5000 && (!info.has_slave || info.slave_dip != 0x00u))
+        return fail("saved A5000 state is missing a compatible slave configuration");
+    return true;
+}
+
+bool Processor::compress_state_gzip(const uint8_t* data, size_t size, juce::MemoryBlock& out)
+{
+    out.reset();
+    if (!data || size == 0) return false;
+    bool ok = false;
+    {
+        juce::MemoryOutputStream mos(out, false);
+        {
+            juce::GZIPCompressorOutputStream gz(mos, 1, juce::GZIPCompressorOutputStream::windowBitsGZIP);
+            ok = gz.write(data, size);
+        }
+        mos.flush();
+    }
+    if (!ok || out.getSize() == 0) { out.reset(); return false; }
+    return true;
+}
+
+bool Processor::decompress_state_if_gzip(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string* err)
+{
+    out.clear();
+    auto fail = [&](const std::string& why) { out.clear(); if (err) *err = why; return false; };
+    if (!data || size == 0) return fail("saved state is empty");
+    if (size >= 2 && data[0] == 0x1F && data[1] == 0x8B) {
+        juce::MemoryInputStream mis(data, size, false);
+        juce::GZIPDecompressorInputStream gz(&mis, false, juce::GZIPDecompressorInputStream::gzipFormat);
+        uint8_t buf[65536];
+        while (!gz.isExhausted()) {
+            const int got = gz.read(buf, int(sizeof(buf)));
+            if (got < 0) return fail("corrupt compressed saved state");
+            if (got == 0) break;
+            if (out.size() + size_t(got) > kMaxStateFileBytes)
+                return fail("decompressed saved state exceeds size limit");
+            out.insert(out.end(), buf, buf + got);
+        }
+        if (out.empty()) return fail("corrupt or empty compressed saved state");
+        return true;
+    }
+    if (size > kMaxStateFileBytes) return fail("saved state exceeds size limit");
+    out.assign(data, data + size);
+    return true;
+}
+
+bool Processor::load_validated_snapshot(const uint8_t* data, size_t size, std::shared_ptr<const std::vector<uint8_t>>& out_raw,
+                                        a4000::StateInfo& out_info, std::string& err)
+{
+    out_raw.reset();
+    std::vector<uint8_t> raw;
+    if (!decompress_state_if_gzip(data, size, raw, &err)) return false;
+    if (!a4000::inspect_state_header(raw.data(), raw.size(), out_info, &err, /*verify_payload=*/true)) return false;
+    if (!is_valid_plugin_state(out_info, &err)) return false;
+    out_raw = std::make_shared<std::vector<uint8_t>>(std::move(raw));
+    return true;
+}
+
 void Processor::getStateInformation(juce::MemoryBlock& dest)
 {
     flush_enc_midi();
+
+    // Snapshot persistence config and any pending/missing fallback BEFORE locking eng_m_ (prevents TOCTOU with boot_main()).
+    std::shared_ptr<const std::vector<uint8_t>> local_pending;
+    juce::String local_proj_dir, local_state_file, local_missing_file;
+    int local_thresh = kStateThresholdNever;
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        local_pending = pending_state_;
+        local_proj_dir = project_dir_;
+        local_state_file = state_file_;
+        local_missing_file = missing_state_file_;
+        local_thresh = normalize_state_threshold(state_threshold_mb_.load());
+    }
+
+    // If an unresolved missing .asst reference is pending, preserve it verbatim across DAW baseline
+    // snapshots / auto-saves instead of overwriting it with an empty cold-booted board.
+    const bool preserve_missing_ref = local_missing_file.isNotEmpty() && local_thresh != kStateThresholdNever;
+
+    // Brief in-memory snapshot under eng_m_; no gzip or disk I/O while holding eng_m_.
+    std::vector<uint8_t> raw_state;
+    bool have_live_state = false;
+    bool snap_a5000 = active_a5000();
+    int snap_simm = active_simm();
+    juce::File dirty_floppy_file;
+    std::vector<uint8_t> dirty_floppy_data;
+    const bool wb = settings().writeback;
+    {
+        RtFadeGuard fade_guard(*this, true);
+        std::lock_guard<std::mutex> l(eng_m_);
+        if (eng_ && eng_->board) {
+            Engine& e = *eng_;
+            capture_eeprom(e, false);
+            if (e.floppy_target != juce::File() && e.board->disk_dirty() && (wb || e.floppy_made)) {
+                dirty_floppy_file = e.floppy_target;
+                dirty_floppy_data = e.board->disk_image();
+                if ((e.board->fdc_control() & 0x30) != 0x20) e.board->disk_clean();
+            }
+            if (!preserve_missing_ref) {
+                struct EdModeGuard {
+                    a4000::Board& b;
+                    bool active = false;
+                    uint32_t pa = 0;
+                    int saved_protect = -1;
+                    unsigned prev_speed = 1;
+                    explicit EdModeGuard(Engine& eng) : b(*eng.board), active(eng.ed_mode)
+                    {
+                        if (!active) return;
+                        prev_speed = b.midi_speed();
+                        b.set_midi_speed(1);
+                        pa = protect_addr(b);
+                        saved_protect = eng.ed_protect_saved;
+                        if (pa && saved_protect >= 0) b.write8(pa, uint8_t(saved_protect));
+                    }
+                    ~EdModeGuard()
+                    {
+                        if (!active) return;
+                        if (pa && saved_protect >= 0) b.write8(pa, 0);
+                        b.set_midi_speed(prev_speed);
+                    }
+                } ed_guard(e);
+
+                if (e.board->save_state(raw_state)) {
+                    have_live_state = true;
+                    snap_a5000 = e.a5000;
+                    snap_simm = e.simm;
+                }
+            }
+        }
+    }
+
+    if (!dirty_floppy_data.empty() && dirty_floppy_file != juce::File()) {
+        if (a4000::write_atomic_file(utf8(dirty_floppy_file.getFullPathName()), dirty_floppy_data.data(), dirty_floppy_data.size()))
+            note(dirty_floppy_file.getFileName() + ": written back");
+        else
+            note("cannot write " + dirty_floppy_file.getFullPathName());
+        std::lock_guard<std::mutex> l(media_m_);
+        if (media_.floppy_file == dirty_floppy_file) media_.floppy = std::move(dirty_floppy_data);
+    }
     flush_eeprom(true);
+    folder_writeback_now();
+
     juce::ValueTree t("ASeries");
     t.setProperty("master", master_vol.load(), nullptr);
     t.setProperty("rec", rec_vol.load(), nullptr);
@@ -1318,6 +1999,10 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     t.setProperty("fb_hue", fb_hue.load(), nullptr);
     t.setProperty("fb_inv", fb_inv.load(), nullptr);
     t.setProperty("multi_out", multi_out.load(), nullptr);
+    t.setProperty("a5000", snap_a5000, nullptr);
+    t.setProperty("simm", snap_simm, nullptr);
+    t.setProperty("state_threshold_mb", local_thresh, nullptr);
+    t.setProperty("project_dir", local_proj_dir, nullptr);
     {
         std::lock_guard<std::mutex> l(media_m_);
         // the floppy (the zip it was made from, if it was), the hard-disk and CD images
@@ -1326,33 +2011,250 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
         t.setProperty("cd", media_.cd ? media_.cd_path.getFullPathName() : juce::String(), nullptr);
         t.setProperty("internal", internal_n_, nullptr);
     }
-    juce::MemoryOutputStream out(dest, false);
-    t.writeToStream(out);
+
+    const uint8_t* raw_ptr = nullptr;
+    size_t raw_size = 0;
+    if (preserve_missing_ref) {
+        // Unresolved missing disk state: preserve the reference verbatim until recovered, dismissed, or reset.
+        t.setProperty("state_mode", "disk", nullptr);
+        t.setProperty("state_encoding", "gzip", nullptr);
+        t.setProperty("state_file", local_missing_file, nullptr);
+    } else if (have_live_state && !raw_state.empty()) {
+        raw_ptr = raw_state.data();
+        raw_size = raw_state.size();
+        local_pending.reset();
+    } else if (local_pending && !local_pending->empty()) {
+        raw_ptr = local_pending->data();
+        raw_size = local_pending->size();
+    }
+
+    if (raw_ptr && raw_size > 0) {
+        juce::MemoryBlock compressed;
+        const bool gz_ok = compress_state_gzip(raw_ptr, raw_size, compressed);
+        if (have_live_state) std::vector<uint8_t>().swap(raw_state);
+        if (gz_ok) {
+            const fs::path proj_path = state_u8path(utf8(local_proj_dir));
+            std::error_code ec;
+            const bool dir_exists = !proj_path.empty() && fs::is_directory(proj_path, ec) && !ec;
+            const bool want_disk = should_offload_state(local_thresh, compressed.getSize(), true);
+            const bool can_disk = should_offload_state(local_thresh, compressed.getSize(), dir_exists);
+            bool saved_to_disk = false;
+            juce::String warn_note;
+
+            if (can_disk) {
+                std::string fname = utf8(local_state_file);
+                fs::path full_path;
+                bool claimed = false;
+                if (is_safe_state_filename(fname)) {
+                    full_path = proj_path / state_u8path(fname);
+                    claimed = ActiveStateClaims::global().claim(this, full_path);
+                }
+                if (!claimed) {
+                    for (int attempt = 0; attempt < 8 && !claimed; ++attempt) {
+                        fname = make_state_filename();
+                        full_path = proj_path / state_u8path(fname);
+                        std::error_code ex_ec;
+                        if (fs::exists(full_path, ex_ec)) continue;
+                        claimed = ActiveStateClaims::global().claim(this, full_path);
+                    }
+                }
+                const std::string full_utf8 = state_path_to_utf8(full_path);
+                if (claimed && !full_utf8.empty()
+                    && a4000::write_atomic_file(full_utf8, static_cast<const uint8_t*>(compressed.getData()), compressed.getSize())) {
+                    saved_to_disk = true;
+                    const juce::String jf = juce::String::fromUTF8(fname.c_str());
+                    t.setProperty("state_mode", "disk", nullptr);
+                    t.setProperty("state_encoding", "gzip", nullptr);
+                    t.setProperty("state_file", jf, nullptr);
+                    bool still_same_dir = false;
+                    {
+                        std::lock_guard<std::mutex> l(state_m_);
+                        still_same_dir = (project_dir_ == local_proj_dir);
+                        if (still_same_dir) {
+                            state_file_ = jf;
+                            state_status_.missing_dir_warn = false;
+                            state_status_.state_file = jf;
+                            state_status_.note = "Saved state to " + jf;
+                        }
+                    }
+                    if (!still_same_dir) ActiveStateClaims::global().release(this);
+                } else {
+                    if (claimed && fname != utf8(local_state_file)) ActiveStateClaims::global().release(this);
+                    warn_note = "Could not write state file in project directory; saved inside DAW project instead";
+                    note(warn_note);
+                }
+            } else if (want_disk && !dir_exists) {
+                warn_note = local_proj_dir.isEmpty()
+                    ? "Project directory is not set; saved inside DAW project instead"
+                    : "Project directory not found; saved inside DAW project instead";
+            }
+
+            if (!saved_to_disk) {
+                t.setProperty("state_mode", "inline", nullptr);
+                t.setProperty("state_encoding", "gzip", nullptr);
+                // Zero-copy transfer of the compressed buffer into ValueTree without JUCE's var(MemoryBlock) copy.
+                t.setProperty("state_blob", juce::MemoryBlock{}, nullptr);
+                if (auto* mb = t.getProperty("state_blob").getBinaryData())
+                    mb->swapWith(compressed);
+                if (local_thresh == kStateThresholdNever) {
+                    ActiveStateClaims::global().release(this);
+                    std::lock_guard<std::mutex> l(state_m_);
+                    state_file_.clear();
+                    state_status_.state_file.clear();
+                }
+                std::lock_guard<std::mutex> l(state_m_);
+                state_status_.missing_dir_warn = warn_note.isNotEmpty();
+                if (warn_note.isNotEmpty()) state_status_.note = warn_note;
+                else if (!state_status_.missing_file_warn) state_status_.note.clear();
+            }
+        }
+    }
+
+    {
+        juce::MemoryOutputStream out(dest, false);
+        t.writeToStream(out);
+    }
 }
 
 void Processor::setStateInformation(const void* data, int size)
 {
+    if (!data || size <= 0) return;
     const auto t = juce::ValueTree::readFromData(data, size_t(size));
     if (!t.isValid() || !(t.hasType("ASeries") || t.hasType("A5005"))) return;   // (A5005: projects saved before m40)
-    master_vol = double(t.getProperty("master", 0.7));
-    rec_vol = double(t.getProperty("rec", 0.5));
-    editor_width = int(t.getProperty("width", 0));
+
+    stop_engine();
+    ActiveStateClaims::global().release(this);
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        pending_state_.reset();
+        state_file_.clear();
+        missing_state_file_.clear();
+        state_status_ = StateStatus{};
+    }
+
+    auto finite_unit = [](double v, double def) { return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : def; };
+    master_vol = finite_unit(double(t.getProperty("master", 0.7)), 0.7);
+    rec_vol = finite_unit(double(t.getProperty("rec", 0.5)), 0.5);
+    editor_width = int(t.getProperty("width", editor_width.load()));   // (what a project does not say stays as it is: the sizes last used)
     editor_on = bool(t.getProperty("editor", false));
     ed_x = int(t.getProperty("ed_x", -1));
     ed_y = int(t.getProperty("ed_y", -1));
-    ed_w = int(t.getProperty("ed_w", 1280));
-    ed_h = int(t.getProperty("ed_h", 820));
-    ed_split = int(t.getProperty("ed_split", 46));
-    ed_size = int(t.getProperty("ed_size", 100));
-    set_size = int(t.getProperty("set_size", 0));
+    ed_w = int(t.getProperty("ed_w", ed_w.load()));
+    ed_h = int(t.getProperty("ed_h", ed_h.load()));
+    ed_size = int(t.getProperty("ed_size", ed_size.load()));
+    set_size = int(t.getProperty("set_size", set_size.load()));
+    ed_split = int(t.getProperty("ed_split", ed_split.load()));
     set_look(false, {int(t.getProperty("lcd_contrast", 50)), int(t.getProperty("lcd_hue", 0)), bool(t.getProperty("lcd_inv", false))});
     set_look(true, {int(t.getProperty("fb_contrast", 50)), int(t.getProperty("fb_hue", 100)), bool(t.getProperty("fb_inv", true))});
     multi_out = bool(t.getProperty("multi_out", false));
-    const juce::File fl(t.getProperty("floppy").toString()), dr(t.getProperty("drive").toString()), cd(t.getProperty("cd").toString());
-    if (t.getProperty("floppy").toString().isNotEmpty() && fl.existsAsFile()) open_file(fl);
-    if (t.getProperty("drive").toString().isNotEmpty() && dr.existsAsFile()) open_file(dr);   // (before m47 a CD image too)
-    if (t.getProperty("cd").toString().isNotEmpty() && cd.existsAsFile()) mount_cd(cd);
-    if (int(t.getProperty("internal", 0)) > 0) use_internal(int(t.getProperty("internal")));
+
+    const Settings global = settings();
+    const bool outer_a5000 = t.hasProperty("a5000") ? bool(t.getProperty("a5000")) : global.a5000;
+    const int outer_simm = normalize_simm_mb(t.hasProperty("simm") ? int(t.getProperty("simm")) : global.simm);
+    const int thresh = normalize_state_threshold(int(t.getProperty("state_threshold_mb", kStateThresholdNever)));
+    const juce::String proj_dir = t.getProperty("project_dir").toString();
+    inst_a5000_ = outer_a5000;
+    inst_simm_ = outer_simm;
+    state_threshold_mb_ = thresh;
+    {
+        std::lock_guard<std::mutex> l(state_m_);
+        project_dir_ = proj_dir;
+    }
+
+    {
+        std::lock_guard<std::mutex> l(media_m_);
+        media_.floppy.clear();
+        media_.floppy_file = juce::File();
+        media_.floppy_from = juce::File();
+        media_.hd.reset();
+        media_.hd_path = juce::File();
+        media_.cd.reset();
+        media_.cd_path = juce::File();
+    }
+    const juce::String fl_s = t.getProperty("floppy").toString();
+    const juce::String dr_s = t.getProperty("drive").toString();
+    const juce::String cd_s = t.getProperty("cd").toString();
+    const juce::File fl(fl_s), dr(dr_s), cd(cd_s);
+    if (fl_s.isNotEmpty() && fl.existsAsFile()) open_file(fl);
+    if (dr_s.isNotEmpty() && dr.existsAsFile()) open_file(dr);   // (before m47 a CD image too)
+    if (cd_s.isNotEmpty() && cd.existsAsFile()) mount_cd(cd);
+    if (int(t.getProperty("internal", 0)) > 0) select_internal(int(t.getProperty("internal")));
+
+    const juce::String mode = t.getProperty("state_mode").toString();
+    if (mode == "inline") {
+        const juce::var& blob_var = t.getProperty("state_blob");
+        if (const auto* mb = blob_var.getBinaryData(); mb && mb->getSize() > 0) {
+            std::shared_ptr<const std::vector<uint8_t>> raw_ptr;
+            a4000::StateInfo info;
+            std::string err;
+            if (load_validated_snapshot(static_cast<const uint8_t*>(mb->getData()), mb->getSize(), raw_ptr, info, err)) {
+                inst_a5000_ = info.a5000;
+                inst_simm_ = int(info.sample_ram_mb);
+                std::lock_guard<std::mutex> l(state_m_);
+                pending_state_ = std::move(raw_ptr);
+            } else {
+                const juce::String msg = "Saved state ignored (" + juce::String::fromUTF8(err.c_str()) + "): cold booting";
+                { std::lock_guard<std::mutex> l(state_m_); state_status_.note = msg; }
+                note(msg);
+            }
+        }
+    } else if (mode == "disk") {
+        const juce::String sf_str = t.getProperty("state_file").toString();
+        const std::string sf = utf8(sf_str);
+        if (!is_safe_state_filename(sf)) {
+            const juce::String msg = "Invalid saved state filename ignored: cold booting";
+            { std::lock_guard<std::mutex> l(state_m_); state_status_.note = msg; }
+            note(msg);
+        } else if (proj_dir.isEmpty()) {
+            const juce::String msg = "Project directory not set for saved state " + sf_str;
+            {
+                std::lock_guard<std::mutex> l(state_m_);
+                missing_state_file_ = sf_str;
+                state_status_.missing_file_warn = true;
+                state_status_.state_file = sf_str;
+                state_status_.note = msg;
+            }
+            note(msg);
+        } else {
+            const fs::path pdir = state_u8path(utf8(proj_dir));
+            const fs::path full_path = pdir.empty() ? fs::path{} : (pdir / state_u8path(sf));
+            std::error_code ec;
+            if (full_path.empty() || !fs::exists(full_path, ec)) {
+                const juce::String msg = "Saved state file not found: " + sf_str;
+                {
+                    std::lock_guard<std::mutex> l(state_m_);
+                    missing_state_file_ = sf_str;
+                    state_status_.missing_file_warn = true;
+                    state_status_.state_file = sf_str;
+                    state_status_.note = msg;
+                }
+                note(msg);
+            } else {
+                std::vector<uint8_t> file_bytes;
+                std::string err;
+                std::shared_ptr<const std::vector<uint8_t>> raw_ptr;
+                a4000::StateInfo info;
+                if (read_state_file_bounded(full_path, kMaxStateFileBytes, file_bytes, &err)
+                    && load_validated_snapshot(file_bytes.data(), file_bytes.size(), raw_ptr, info, err)) {
+                    inst_a5000_ = info.a5000;
+                    inst_simm_ = int(info.sample_ram_mb);
+                    const bool claimed = ActiveStateClaims::global().claim(this, full_path);
+                    std::lock_guard<std::mutex> l(state_m_);
+                    pending_state_ = std::move(raw_ptr);
+                    state_file_ = claimed ? sf_str : juce::String();
+                    state_status_.state_file = state_file_;
+                } else {
+                    const juce::String msg = "Saved state file unreadable (" + juce::String::fromUTF8(err.c_str()) + "): cold booting";
+                    { std::lock_guard<std::mutex> l(state_m_); state_status_.note = msg; }
+                    note(msg);
+                }
+            }
+        }
+    }
+
+    state_gen++;                                        // (an editor that is open already takes the sizes now: Editor::timerCallback)
+    ui_state_seq_++;
+    start_boot();
 }
 
 // ---------------------------------------------------------------------------------------------------- the editor's link
@@ -1366,11 +2268,6 @@ bool key_named(const std::string& n, int& row, int& bit)
     for (int c = 0; c < 19; c++)
         if (n == names[c]) { key_pos(c, row, bit); return true; }
     return false;
-}
-// the Bulk Protect switch of firmware V2 (0475mst1): the byte at 0x15F7236, which the code at 0x87C70 / 0x8A1E0 addresses
-uint32_t protect_addr(a4000::Board& b)
-{
-    return b.read32(0x87CA4) == 0x015F7236u && b.read32(0x8A21C) == 0x015F7236u ? 0x15F7236u : 0;
 }
 // LCD rows (bits as hex, MSB = leftmost pixel) at (x0, y0), w wide
 bool lcd_rows(const rs7000lcd::Frame& f, const char* const* rows, int n, int x0, int y0, int w)
@@ -1616,7 +2513,7 @@ void Processor::ed_keys(std::vector<std::string> steps)
 
 int Processor::ed_keys_state(std::string& fail) const
 {
-    const int s = ed_keys_state_.load();
+    const int s = ed_keys_state_.load(std::memory_order_acquire);
     if (s < 0) { std::lock_guard<std::mutex> l(const_cast<std::mutex&>(ed_m_)); fail = ed_keys_fail_; }
     return s;
 }

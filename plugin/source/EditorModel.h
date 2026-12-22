@@ -9,6 +9,8 @@
 
 #include <juce_core/juce_core.h>
 
+#include "ZoneTemplate.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -93,6 +95,7 @@ public:
     std::vector<Zone> zones(const std::string& prog_no);   // (lock m)
     bool bank_enabled(const Bank* b, int p2) const;
     static int read_param(const SampleParam& p, const std::vector<uint8_t>& block);
+    bool current_param(const Zone& z, const SampleParam& p, int& out);   // the value the zone has now (the bank's when it overrides)
     static std::string pkey(const std::vector<int>& P);
 
     // ---- what the view asks for (message thread); each runs as a job ----
@@ -142,6 +145,23 @@ public:
     void slice_to_keys(const Zone& z, int slices, int key);
     void rename_program(const std::string& prog_no, const std::string& to);
 
+    // a sample taken out of a bank, or put into one, with the sampler's bank-link message (58 04); an unlinked sample stays in memory
+    void remove_from_bank(const std::string& bank, const std::string& sample);
+    void add_to_bank(const std::string& bank, const std::string& sample);
+    std::vector<std::string> samples_in_no_bank();      // what add_to_bank takes (a sample is in one bank at most)
+
+    // ---- pages and samples to files ----
+    // What a page carries to another zone: not the key and velocity range and the original key (Mapping), nor the whole Wave page (start,
+    // end and loop are in samples of this wave).
+    static bool group_copyable(const std::string& group);
+    static bool param_copyable(const SampleParam& p);
+    // a page of a zone's sample settings as a text file (ZoneTemplate.h), and one read back: the page's name and its values as (index in
+    // ed::sample_params(), value), or "" with err
+    bool save_page_file(const Zone& z, const std::string& group, const juce::File& f, std::string& err);
+    static std::string load_page_file(const juce::File& f, std::vector<std::pair<int, int>>& values, std::string& err);
+    // the sample's wave as a 16-bit WAV (stereo as two channels) with its sampling rate, original key and, when it loops, the loop
+    void export_sample(const std::string& sample, const juce::File& f);
+
     std::function<void()> on_change;                   // message thread: render again
     std::function<void(const juce::String&, bool)> on_status;   // message thread: text, busy
     void status(const juce::String& t, bool busy);
@@ -185,6 +205,7 @@ private:
     void loop_remix_job(const Zone& z, int variation, int slices);
     std::string run_keys(const std::vector<std::string>& steps, int timeout_ms);   // a key script to its end: "" or what failed
     void rename_sample_job(const std::string& from, const std::string& to);
+    void bank_link_job(const std::string& bank, const std::string& sample, bool on);
     void rename_program_job(const std::string& prog_no, const std::string& to);
 
     Processor& proc;
@@ -199,6 +220,7 @@ private:
     std::atomic<bool> change_posted_{false};
     std::string wave_loading_, wave_failed_;           // (lock m)
     bool quit_ = false, ed_on_ = false;
+    uint64_t ed_gen_ = 0;
     std::deque<Bytes> inbox_;                          // whole SysEx messages not yet waited for (worker thread)
     Bytes in_buf_;
     std::string reading_pp_;

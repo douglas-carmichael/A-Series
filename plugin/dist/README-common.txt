@@ -20,7 +20,7 @@ From the top:
                   files + 256 MB, up to 2 GB; held in memory, so it takes that much RAM); INTERNAL: where it is, Back up,
                   New INTERNAL... (backed up, then made again empty).
   Reset Emulator  restarts the sampler; under it, "A-Series on GitHub" (the project page) and the format and version of
-                  this instance (e.g. "A-Series VST3 0.7.4").  The folder drive goes back into its folder by itself, 3 s
+                  this instance (e.g. "A-Series VST3 0.7.5").  The folder drive goes back into its folder by itself, 3 s
                   after the A4000's last write to it.
 A project keeps the volume knobs, the window's size, the floppy (or the zip it came from), the hard-disk and CD images that were
 in, and its INTERNAL.

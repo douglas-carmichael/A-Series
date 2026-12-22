@@ -214,10 +214,10 @@ void sh_cmt_device::cnt_update(int clk, u64 current_time)
 {
 	if(!((m_str >> clk) & 1))
 		return;
-	u64 step = (m_cor[clk] + 1) << (3 + 2*BIT(m_csr[clk], 0, 2));
+	u64 step = (u64(m_cor[clk]) + 1) << (3 + 2*BIT(m_csr[clk], 0, 2));
 	if(m_next_event[clk]) {
-		while(current_time >= m_next_event[clk])
-			m_next_event[clk] += step;
+		if(current_time >= m_next_event[clk])
+			m_next_event[clk] += (((current_time - m_next_event[clk]) / step) + 1) * step;
 		u64 delta = m_next_event[clk] - current_time;
 		m_cnt[clk] = m_cor[clk] - ((delta - 1) >> (3 + 2*BIT(m_csr[clk], 0, 2)));
 	}

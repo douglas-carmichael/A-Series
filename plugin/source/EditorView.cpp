@@ -344,7 +344,12 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             if (kind == 20) return;
             juce::PopupMenu menu;
             menu.addItem(1, "Add to program " + juce::String(m.model.prog), !m.model.prog.empty());
-            menu.showMenuAsync(juce::PopupMenu::Options(), [self = juce::Component::SafePointer<Browser>(this)](int r) { if (self && r == 1) self->add_selected(); });
+            const std::string one = kind == 16 && row >= 0 && row < int(items.size()) && list.getNumSelectedRows() <= 1 ? items[size_t(row)].name.toStdString() : std::string();
+            if (!one.empty()) { menu.addSeparator(); m.sample_items(menu, one); }
+            menu.showMenuAsync(juce::PopupMenu::Options(), [self = juce::Component::SafePointer<Browser>(this), one](int r) {
+                if (!self || !r) return;
+                if (r == 1) self->add_selected(); else self->m.sample_action(r, one);
+            });
         }
         void listBoxItemDoubleClicked(int, const juce::MouseEvent&) override { add_selected(); }
         void returnKeyPressed(int row) override { if (kind == 20) open(row); else add_selected(); }
@@ -396,7 +401,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     WaveView wave{*this};
     KeysView keys{*this};
     Split split{*this};
-    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy page"}, paste{"Paste page"}, fit{"All keys"}, zoom_zones{"Fit zones"};
+    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy"}, paste{"Paste"}, files{"File" + ELLIPSIS}, fit{"All keys"}, zoom_zones{"Fit zones"};
     juce::ComboBox prog_box, size_box;
     std::vector<std::unique_ptr<juce::TextButton>> upper_tabs, page_tabs;
     struct PageBody : juce::Component {} body;
@@ -408,6 +413,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     std::array<uint32_t, 4> notes_seen{};
     juce::TooltipWindow tips{&view, 600};
     std::optional<std::pair<int, juce::int64>> sounding;   // a note played by audition(), and when it stops
+    std::unique_ptr<juce::FileChooser> chooser;        // a page or a sample to or from a file
     struct { juce::String group; std::vector<std::pair<int, int>> v; } clip;   // a page copied: (index in sample_params, value)
 
     Impl(EditorView& v, Processor& p) : EditorHost(p), view(v)
@@ -415,7 +421,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         view.setLookAndFeel(&lnf);
         for (juce::Component* c : {(juce::Component*)&browser, (juce::Component*)&map, (juce::Component*)&table, (juce::Component*)&wave, (juce::Component*)&keys, (juce::Component*)&split,
                                    (juce::Component*)&read, (juce::Component*)&undo_b, (juce::Component*)&redo_b, (juce::Component*)&prev, (juce::Component*)&next, (juce::Component*)&copy,
-                                   (juce::Component*)&paste, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
+                                   (juce::Component*)&paste, (juce::Component*)&files, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
             view.addAndMakeVisible(c);
         vp.setViewedComponent(&body, false);
         vp.setScrollBarsShown(true, false);
@@ -439,6 +445,8 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         paste.setTooltip("Set the copied values on every selected zone");
         copy.onClick = [this] { copy_page(); };
         paste.onClick = [this] { paste_page(); };
+        files.setTooltip("Keep this page in a file, or set the selected zones from one");
+        files.onClick = [this] { page_file_menu(); };
         fit.onClick = [this] { axis.set(0, 128); axis_changed(); };
         zoom_zones.onClick = [this] { fit_zones(); };
         for (const char* t : {"Keymap", "Zones", "Waveform"}) add_tab(upper_tabs, t, th::SAMPLE, [this, t] { set_upper(t); });
@@ -556,9 +564,11 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         undo_b.setTooltip(history.can_undo() ? "Undo: " + juce::String(history.undo_label()) : juce::String());
         redo_b.setTooltip(history.can_redo() ? "Redo: " + juce::String(history.redo_label()) : juce::String());
         const Page& pg = page_of(page);
-        const bool copies = !pg.program && juce::String(pg.group) != "Wave" && juce::String(pg.group) != "In this program";
+        const bool copies = !pg.program && EditorModel::group_copyable(pg.group);
         copy.setVisible(copies);
         paste.setVisible(copies);
+        files.setVisible(copies);
+        files.setEnabled(!model.sel.sample.empty());
         copy.setEnabled(!model.sel.sample.empty());
         paste.setEnabled(!model.sel.sample.empty() && clip.group == pg.group);
         view.repaint(r_zone);
@@ -895,6 +905,14 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             line->on_run = [this, from = z.sample](const juce::String& t) { history.clear(); model.rename_sample(from, t.toStdString()); };
             nm->add(std::move(line));
             nm->add(std::make_unique<TextLine>("Up to 16 characters. Programs and banks that use the sample follow.", 18));
+            if (!z.bank.empty()) {
+                Module* bk = module("Bank " + juce::String(z.bank), c);
+                auto bl = std::make_unique<ButtonLine>();
+                bl->add("Take this sample out", [this, bank = z.bank, name = z.sample] { history.clear(); model.remove_from_bank(bank, name); });
+                bl->add("Put a sample in" + ELLIPSIS, [this, bank = z.bank] { bank_menu(bank); });
+                bk->add(std::move(bl));
+                bk->add(std::make_unique<TextLine>("Taken out, it stays in memory as a sample of its own.", 18));
+            }
             fill(module("Keys", c), pick, {"Key cross-fade", "Key low", "Key high", "Original key"}, c);
             fill(module("Velocity", c), pick, {"Velocity low", "Velocity high", "Velocity x-fade low", "Velocity x-fade high"}, c);
             fill(module("Voice", c), pick, {"Mono", "MIDI receive channel", "Alternate group"}, c);
@@ -952,6 +970,11 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     void build_wave_tools(const Zone& z, juce::Colour c)
     {
         static int trim_mode = 3, tempo = 0, variation = 0, remix_slices = 0, slice_mode = 0, none = 0;
+        Module* w = module("Sample file", c);
+        auto wb = std::make_unique<ButtonLine>();
+        wb->add("Save as WAV" + ELLIPSIS, [this, name = z.sample] { export_wav(name); });
+        w->add(std::move(wb));
+        w->add(std::make_unique<TextLine>("16-bit, with its sampling rate, original key and loop.", 18));
         if (!z.bank.empty()) { module("Tools", c)->add(std::make_unique<TextLine>("This sample plays through the bank " + juce::String(z.bank) + ". Add the sample itself to a program to trim, remix or slice it.", 50)); return; }
         juce::StringArray tempos{"Find the tempo"};
         for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
@@ -1150,19 +1173,21 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             m.addItem(15, "Root from the sample's name");
             m.addSeparator();
             m.addItem(20, "Edit the waveform");
+            if (n == 1 && z) sample_items(m, z->sample);
             m.addSeparator();
             m.addItem(2, z && !z->bank.empty() ? "Remove the bank from the program" : "Remove from the program");
         } else {
             m.addItem(3, "Select all zones", !map.zones().empty());
             m.addItem(4, "Import files" + ELLIPSIS, !model.programs.empty());
         }
-        m.showMenuAsync(juce::PopupMenu::Options(), [this, key, alive = juce::Component::SafePointer<EditorView>(&view)](int r) {
+        m.showMenuAsync(juce::PopupMenu::Options(), [this, key, sample = z ? z->sample : std::string(), alive = juce::Component::SafePointer<EditorView>(&view)](int r) {
             if (!alive || !r) return;
             if (r == 1) audition(-1);
             else if (r == 2) remove_selected();
             else if (r == 3) select_all();
             else if (r == 4) browser.import.triggerClick();
             else if (r == 20) set_upper("Waveform");
+            else if (r >= 100) sample_action(r, sample);
             else arrange(r);
         });
         juce::ignoreUnused(key);
@@ -1221,7 +1246,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         clip.group = page_of(page).group;
         clip.v.clear();
         const auto& sp = ed::sample_params();
-        for (size_t i = 0; i < sp.size(); i++) if (clip.group == sp[i].group) clip.v.push_back({int(i), zone_value(*z, sp[i])});
+        for (size_t i = 0; i < sp.size(); i++) if (clip.group == sp[i].group && EditorModel::param_copyable(sp[i])) clip.v.push_back({int(i), zone_value(*z, sp[i])});
         say("Copied the " + page + " page of " + juce::String(z->sample) + ".");
         refresh_values();
     }
@@ -1236,6 +1261,89 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             }
         });
         say("Pasted onto " + juce::String(int(zs.size())) + (zs.size() == 1 ? " zone." : " zones."));
+    }
+
+    // ---- pages and samples to files, and what a bank holds ----
+    static juce::File documents() { return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory); }
+    void page_file_menu()
+    {
+        juce::PopupMenu m;
+        m.addItem(1, "Save this page to a file" + ELLIPSIS);
+        m.addItem(2, "Load a page from a file" + ELLIPSIS);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(files), [this, alive = juce::Component::SafePointer<EditorView>(&view)](int r) {
+            if (!alive || !r) return;
+            const auto z = primary();
+            if (!z) return;
+            if (r == 2) {
+                chooser = std::make_unique<juce::FileChooser>("Load a page of settings", documents(), "*.txt");
+                chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                     [this](const juce::FileChooser& c) { if (c.getResult() != juce::File()) load_page(c.getResult()); });
+                return;
+            }
+            const std::string grp = page_of(page).group;
+            chooser = std::make_unique<juce::FileChooser>("Save the " + page + " page", documents().getChildFile(juce::File::createLegalFileName(juce::String(z->sample) + " " + page + ".txt")), "*.txt");
+            chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                                 [this, z = *z, grp, title = page](const juce::FileChooser& c) {
+                                     if (c.getResult() == juce::File()) return;
+                                     std::string err;
+                                     say(model.save_page_file(z, grp, c.getResult(), err) ? "Saved the " + title + " page in " + c.getResult().getFileName() + "." : juce::String(err));
+                                 });
+        });
+    }
+    bool load_page(const juce::File& f)                // onto the selected zones, as if it had been copied
+    {
+        std::string err;
+        std::vector<std::pair<int, int>> v;
+        const juce::String grp = EditorModel::load_page_file(f, v, err);
+        if (grp.isEmpty()) { say(juce::String(err)); return false; }
+        clip.group = grp;
+        clip.v = std::move(v);
+        for (const auto& p : PAGES) if (!p.program && grp == p.group && grp != page_of(page).group) { set_page(p.title); break; }
+        paste_page();
+        refresh_values();
+        return true;
+    }
+    void export_wav(const std::string& sample)
+    {
+        chooser = std::make_unique<juce::FileChooser>("Save the sample as a WAV file", documents().getChildFile(juce::File::createLegalFileName(juce::String(sample) + ".wav")), "*.wav");
+        chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                             [this, sample](const juce::FileChooser& c) { if (c.getResult() != juce::File()) model.export_sample(sample, c.getResult().withFileExtension("wav")); });
+    }
+    // Entries for one sample, from id 100 up; sample_action() does what was picked.  A sample is in one bank at most.
+    void sample_items(juce::PopupMenu& m, const std::string& sample)
+    {
+        m.addItem(100, "Save as WAV" + ELLIPSIS);
+        const std::string in = model.bank_of_sample(sample);
+        if (!in.empty()) { m.addItem(101, "Take out of the bank " + juce::String(in)); return; }
+        juce::PopupMenu b;
+        const auto names = bank_names();
+        for (size_t i = 0; i < names.size(); i++) b.addItem(1000 + int(i), juce::String(names[i]));
+        m.addSubMenu("Put into a bank", b, !names.empty());
+    }
+    void sample_action(int r, const std::string& sample)
+    {
+        if (r == 100) { export_wav(sample); return; }
+        const std::string in = model.bank_of_sample(sample);
+        const auto names = bank_names();
+        if (r == 101 && !in.empty()) { history.clear(); model.remove_from_bank(in, sample); }
+        else if (r >= 1000 && r - 1000 < int(names.size())) { history.clear(); model.add_to_bank(names[size_t(r - 1000)], sample); }
+    }
+    void bank_menu(const std::string& bank)
+    {
+        const auto free = model.samples_in_no_bank();
+        juce::PopupMenu m;
+        if (free.empty()) m.addItem(1, "Every sample is in a bank already", false);
+        for (size_t i = 0; i < free.size(); i++) m.addItem(int(i) + 2, juce::String(free[i]));
+        m.showMenuAsync(juce::PopupMenu::Options(), [this, bank, free, alive = juce::Component::SafePointer<EditorView>(&view)](int r) {
+            if (alive && r > 1) { history.clear(); model.add_to_bank(bank, free[size_t(r - 2)]); }
+        });
+    }
+    std::vector<std::string> bank_names()
+    {
+        std::lock_guard<std::recursive_mutex> l(model.m);
+        std::set<std::string> n;
+        for (const auto& o : model.objects) if (o.type == 17) n.insert(o.name);
+        return {n.begin(), n.end()};
     }
 
     // ---- hints, meters, the notes sounding ----
@@ -1324,8 +1432,9 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             x += bw;
         }
         auto cp = r_ptabs.withHeight(34).reduced(8, 4);
-        paste.setBounds(cp.removeFromRight(82)); cp.removeFromRight(4);
-        copy.setBounds(cp.removeFromRight(82));
+        files.setBounds(cp.removeFromRight(48)); cp.removeFromRight(4);
+        paste.setBounds(cp.removeFromRight(56)); cp.removeFromRight(4);
+        copy.setBounds(cp.removeFromRight(56));
         vp.setBounds(r);
         layout_page();
         view.repaint();
@@ -1422,6 +1531,8 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         if (mods.isCommandDown() && (c == 'z' || c == 'Z')) { if (mods.isShiftDown()) redo(); else undo(); return true; }
         if (mods.isCommandDown() && (c == 'y' || c == 'Y')) { redo(); return true; }
         if (mods.isCommandDown() && (c == 'a' || c == 'A')) { select_all(); return true; }
+        if (mods.isCommandDown() && (c == 'c' || c == 'C') && copy.isVisible() && copy.isEnabled()) { copy_page(); return true; }
+        if (mods.isCommandDown() && (c == 'v' || c == 'V') && paste.isVisible() && paste.isEnabled()) { paste_page(); return true; }
         if (!map.hasKeyboardFocus(true) && !table.hasKeyboardFocus(true)) return false;
         if ((c == juce::KeyPress::deleteKey || c == juce::KeyPress::backspaceKey) && !picked.empty()) { remove_selected(); return true; }
         const int step = mods.isShiftDown() ? 12 : 1;
@@ -1457,6 +1568,7 @@ void EditorView::show(const juce::String& upper, const juce::String& page)
     if (page.isNotEmpty()) m_->set_page(page);
     if (upper.isNotEmpty()) { m_->upper = upper; m_->layout(); m_->refresh(); }
 }
+bool EditorView::load_page(const juce::File& f) { return m_->load_page(f); }
 void EditorView::select_zones(int first, int count)
 {
     const auto zs = m_->model.zones(m_->model.prog);

@@ -717,8 +717,10 @@ public:
 		s.v(m_cycles);
 		u32 n = u32(m_timers.size());
 		s.v(n);
-		if (n != m_timers.size())
-			return;                       // 数が違う。読み手が食い違いを見る
+		if (!s.writing() && (!s.ok() || n != m_timers.size())) {
+			s.fail("timer count mismatch");
+			return;
+		}
 		for (auto &t : m_timers)
 			t->state_sync(s);
 	}

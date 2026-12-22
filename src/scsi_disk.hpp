@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+namespace rs7000lcd { class StateIO; }
+
 namespace a4000 {
 
 // one track of a CD-ROM, for READ TOC (src/cd_image.hpp makes them from .cue sheets and raw images)
@@ -196,6 +198,23 @@ public:
     }
     uint8_t status() const { return status_; }
     uint8_t last_op() const { return last_op_; }
+    // Transient SCSI protocol state (excludes BlockStore image bytes) for failure-atomic state restore.
+    struct ProtoState {
+        bool cdrom = false;
+        uint64_t size = 0;
+        size_t bs = 512;
+        std::vector<uint8_t> in;
+        size_t out_len = 0;
+        uint32_t out_lba = 0;
+        uint8_t status = 0, sense_key = 0, asc = 0, last_op = 0;
+        bool unit_attention = true;
+    };
+    void write_proto_state(rs7000lcd::StateIO &s) const;
+    static bool read_proto_state(rs7000lcd::StateIO &s, ProtoState &out);
+    // Applies parsed protocol state; returns false (and resets target) if geometry/kind differs.
+    bool apply_proto_state(const ProtoState &ps);
+    void clear_protocol_state();
+    bool state(rs7000lcd::StateIO &s);
 
 private:
     std::shared_ptr<BlockStore> st_;

@@ -39,3 +39,13 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
   (nullptr: every instruction, as before).
 * `src/mame/cpu/sh.h` / `sh2.cpp`: per-CPU `set_pc_hook(fn, ctx, filter)` / `set_pc_hook_filter(filter)` so multiple `a4000::Board`
   instances (and master/slave CPUs) invoke their own hooks without sharing process-global pointers.
+* `src/state.h`: `state_io::fail(const char *)` and `position()` made public; explicit `v(bool &)` prevents invalid-bool UB; bounded tag copy.
+* `src/compat/mamecompat.h`: `running_machine::state_sync()` calls `s.fail(...)` on timer-count mismatch.
+* `swp30.cpp`, "A4000 patch": zero-initializes POD block/MEG storage padding; flushes subnormals in `m_a4000_dc`; guards `read_8c`
+  against DPCM position wraparound; `swp30_device::state()` validates `m_reverb_ram` size, POD bool/range/index invariants
+  (`streaming`, `envelope`, `lfo`, `meg_state`, `m_meg_ix2_act`), resets cached MEG idle/JIT generations, clears transient
+  `m_a4000_meg_off` on load, and (for `version >= 18`) serializes `m_meg_flag_hist` plus validated staged A4000 mute, DC,
+  ramp, route-delay and effect-queue fields.
+* `src/mame/cpu/sh.cpp`, `sh2.cpp`, `sh_adc.cpp`, `sh_cmt.cpp`, `sh_mtu.cpp`, `sh_sci.cpp`: zero-initializes `m_sh2_state_storage`
+  padding, flushes the SH-2 JIT on load, computes CMT counter catch-up in O(1), serializes `sh_sci_device::m_speed` for
+  `version >= 18`, and validates CPU/IRQ/ADC/MTU/SCI state and active event-timestamp lag invariants on load.

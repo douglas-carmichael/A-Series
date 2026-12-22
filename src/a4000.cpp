@@ -14,6 +14,10 @@
 #include "eeprom24.hpp"
 #include "fdc765.hpp"
 #include "cd_image.hpp"
+#include <bit>
+#include "rs7000lcd/state_io.hpp"
+#include "state.h"
+#include "wave_ram_codec.hpp"
 #include "mb89352.hpp"
 #include "mame/cpu/sh7042.h"
 #include "mame/sound/swp30.h"
@@ -109,7 +113,7 @@ FILE *open_eeprom_read(const std::string &path)
 
 }  // namespace
 
-bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size)
+bool write_atomic_file(const std::string &path, const uint8_t *data, size_t size)
 {
     if (path.empty() || path.find('\0') != std::string::npos || !data || size == 0) return false;
     static std::atomic<uint64_t> temp_seq{0};
@@ -119,6 +123,8 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
 #if defined(_WIN32)
     std::wstring wpath;
     if (!path_to_wide(path, wpath)) return false;
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
     const std::wstring wtmp = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"."
         + std::to_wstring(dso_tag) + L"." + std::to_wstring(seq);
     FILE *f = _wfopen(wtmp.c_str(), L"wb");
@@ -134,13 +140,13 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
         return false;
     }
     bool moved = false;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         const DWORD err = GetLastError();
-        if (attempt == 3 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
+        if (attempt == 7 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
         Sleep(DWORD(5 * (attempt + 1) + (seq & 7u)));
     }
     if (!moved) {
@@ -174,6 +180,11 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
     }
     return true;
 #endif
+}
+
+bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size)
+{
+    return write_atomic_file(path, data, size);
 }
 
 // ---- the .pgm decoder --------------------------------------------------------------------------------------------------
@@ -315,12 +326,14 @@ struct Board::Impl {
                 v[8] = asgn[0]; v[9] = asgn[1];
                 for (int c = 0; c < Board::kAuxChannels; c++) {
                     aux_dc_y[c] = v[c] - aux_dc_x[c] + 0.99929 * aux_dc_y[c];
+                    if (std::fabs(aux_dc_y[c]) < 1e-30) aux_dc_y[c] = 0.0;
                     aux_dc_x[c] = v[c];
                     aux_audio.push_back(int16_t(std::clamp(std::lround(aux_dc_y[c]), -32768L, 32767L)));
                 }
             }
             for (int c = 0; c < 2 && opt.sound; c++) {
                 dc_y[c] = x[c] - dc_x[c] + 0.99929 * dc_y[c];
+                if (std::fabs(dc_y[c]) < 1e-30) dc_y[c] = 0.0;
                 dc_x[c] = x[c];
                 audio.push_back(int16_t(std::clamp(std::lround(dc_y[c]), -32768L, 32767L)));
             }
@@ -328,7 +341,7 @@ struct Board::Impl {
         if (audio.size() - audio_head > 2 * Board::kSampleRate) {     // nobody is listening: keep 1 s
             const size_t drop = audio.size() - 2 * Board::kSampleRate - audio_head;
             audio_head += drop;
-            if (aux_out) aux_head += drop / 2 * Board::kAuxChannels;
+            if (aux_out) aux_head = std::min(aux_head + drop / 2 * Board::kAuxChannels, aux_audio.size());
         }
         if (audio_head > 1 << 16) {
             audio.erase(audio.begin(), audio.begin() + long(audio_head)); audio_head = 0;
@@ -338,7 +351,7 @@ struct Board::Impl {
     Fdc765 fdc;                           // 0xE00000 floppy controller (src/fdc765.hpp)
     // a floppy swap from the host (Board::insert_disk): the new image, waiting until the firmware has seen the drive empty
     std::vector<uint8_t> fd_pending;
-    bool fd_pending_on = false, fd_pending_wp = false;
+    bool fd_pending_on = false, fd_pending_wp = false, fd_pending_dirty = false;
     uint64_t fd_eject_at = 0;             // when the last floppy came out (cycles; 0: long ago)
     uint64_t disk_key_at = 0;             // a DISK key press to make (or let go) at this cycle
     bool disk_key_down = false;
@@ -608,10 +621,13 @@ struct Board::Impl {
     bool svc_on = false;
     std::vector<ServiceCall> svc;
     std::deque<uint32_t> jumps;            // the most recent `jump_limit` branch targets
+    uint64_t flash_hash = 0;               // cached FNV-1a of flash (updated by constructor and load_app)
+    bool fast_mode = false;                // last set_fast() setting
 
-    explicit Impl(Board *b, const Options &o) : self(b), opt(o)
+    explicit Impl(Board *b, const Options &o, bool alloc_wave_ram = true) : self(b), opt(o)
     {
         flash.assign(kFlashSize, 0xFF);
+        flash_hash = fnv1a_64(flash.data(), flash.size());
         sram.assign(kSramSize, 0);
         dram.assign(kDramSize, 0);
         iram.assign(kIramSize, 0);
@@ -660,9 +676,11 @@ struct Board::Impl {
             const unsigned simm = opt.sample_ram_mb >= 128 ? 128 : opt.sample_ram_mb >= 64 ? 64 : opt.sample_ram_mb >= 32 ? 32
                                 : opt.sample_ram_mb >= 16 ? 16 : opt.sample_ram_mb >= 8 ? 8 : 0;
             const unsigned total = simm == 128 ? 128 : simm + 4;
-            wave_ram.assign(size_t(total) << 20, 0);
             swp.set_wave_rom(nullptr, 0);
-            swp.set_sample_ram_at(wave_ram.data(), u32(0x2000000 - (wave_ram.size() >> 2)), wave_ram.size());
+            if (alloc_wave_ram) {
+                wave_ram.assign(size_t(total) << 20, 0);
+                swp.set_sample_ram_at(wave_ram.data(), u32(0x2000000 - (wave_ram.size() >> 2)), wave_ram.size());
+            }
             swp.set_a4000_wave_port(true);
         }
         sintab.resize(0x8000);            // quarter-wave sine for the LFOs: RS7007's stand-in (the chip's own table is not dumped)
@@ -676,11 +694,14 @@ struct Board::Impl {
         cpu->sci_rx_w<0>(1);
         cpu->sci_rx_w<1>(1);
 
+        // Only configure process-wide JIT env var on primary board construction (never during staged load_state()).
+        if (alloc_wave_ram && !opt.jit) {
 #if defined(_WIN32)
-        if (!opt.jit) _putenv_s("SMU2000_SH2_JIT", "0");
+            _putenv_s("SMU2000_SH2_JIT", "0");
 #else
-        if (!opt.jit) setenv("SMU2000_SH2_JIT", "0", 1);
+            setenv("SMU2000_SH2_JIT", "0", 1);
 #endif
+        }
         // the addresses pc_hook acts on (with no tracing on): the rest of the instructions skip the call
         hook_filter.assign(0x400000 >> 7, 0);
         for (uint32_t a : {kDlyTsk, kConsoleGetc, kConsolePutc, 0x0004317Eu, 0x00042F4Au}) hook_filter[a >> 7] |= uint8_t(1u << ((a >> 4) & 7));
@@ -958,7 +979,10 @@ struct Board::Impl {
         swp.reset();
         swp_frames = cpu->total_cycles() / opt.cpu_hz * Board::kSampleRate + cpu->total_cycles() % opt.cpu_hz * Board::kSampleRate / opt.cpu_hz;
         audio.clear(); audio_head = 0;
+        aux_audio.clear(); aux_head = 0;
         dc_x[0] = dc_x[1] = dc_y[0] = dc_y[1] = 0;
+        std::fill(std::begin(aux_dc_x), std::end(aux_dc_x), 0.0);
+        std::fill(std::begin(aux_dc_y), std::end(aux_dc_y), 0.0);
         std::fill(std::begin(spf_reg), std::end(spf_reg), u16(0));
         spf_head = spf_len = 0; spf_div_cnt = 0;
         led_latch[0xF] = 0;               // (IC51 cleared by RES)
@@ -1093,10 +1117,12 @@ struct Board::Impl::Slave {
     std::map<uint32_t, Board::Unmapped> unmapped;
     std::vector<uint32_t> trace_pcs;      // A4K_STRACEPC=hex,...
     bool tty_stderr = std::getenv("A4K_SLAVE_TTY") != nullptr;
+    uint64_t flash_hash = 0;
 
     explicit Slave(Impl &mm) : m(mm)
     {
         flash.assign(kFlashSize, 0xFF);
+        flash_hash = fnv1a_64(flash.data(), flash.size());
         dram.assign(kDramSize, 0);
         iram.assign(kIramSize, 0);
         cpu = &cfg.make<sh7043a_device>(cpu_finder, m.opt.cpu_hz);
@@ -1105,7 +1131,8 @@ struct Board::Impl::Slave {
         for (auto &d : cfg.m_devices) d->set_machine(&machine);
         // the same sample memory as the master's chip (one SIMM bank on the wave bus [?])
         swp.set_wave_rom(nullptr, 0);
-        swp.set_sample_ram_at(m.wave_ram.data(), u32(0x2000000 - (m.wave_ram.size() >> 2)), m.wave_ram.size());
+        if (!m.wave_ram.empty())
+            swp.set_sample_ram_at(m.wave_ram.data(), u32(0x2000000 - (m.wave_ram.size() >> 2)), m.wave_ram.size());
         swp.set_a4000_wave_port(true);
         swp.set_sintab(m.sintab.data(), m.sintab.size());
         build_bus();
@@ -1378,7 +1405,12 @@ Board::~Board()
     }
 }
 
-bool Board::load_app(const std::vector<uint8_t> &image, uint32_t load) { return boot_standin(p_->flash, image, load); }
+bool Board::load_app(const std::vector<uint8_t> &image, uint32_t load)
+{
+    if (!boot_standin(p_->flash, image, load)) return false;
+    p_->flash_hash = fnv1a_64(p_->flash.data(), p_->flash.size());
+    return true;
+}
 bool Board::load_slave(const std::vector<uint8_t> &image, uint32_t load)
 {
     if (!p_->opt.a5000 || p_->started) return false;
@@ -1387,7 +1419,9 @@ bool Board::load_slave(const std::vector<uint8_t> &image, uint32_t load)
         p_->slave_traces = !p_->slave->trace_pcs.empty();
         p_->update_hook_filter();
     }
-    return boot_standin(p_->slave->flash, image, load);
+    if (!boot_standin(p_->slave->flash, image, load)) return false;
+    p_->slave->flash_hash = fnv1a_64(p_->slave->flash.data(), p_->slave->flash.size());
+    return true;
 }
 bool Board::has_slave() const { return p_->slave != nullptr; }
 const std::string &Board::slave_console() const { static const std::string none; return p_->slave ? p_->slave->tty : none; }
@@ -1437,6 +1471,7 @@ bool Board::insert_disk(std::vector<uint8_t> image, bool write_protect)
         if (!d.fd_eject_at) d.fd_eject_at = now;
         d.fd_pending = std::move(image);
         d.fd_pending_wp = write_protect;
+        d.fd_pending_dirty = false;
         d.fd_pending_on = true;
         return true;
     }
@@ -1455,8 +1490,9 @@ void Board::Impl::fd_step()
     const uint64_t now = cpu->total_cycles();
     if (fd_pending_on && (fdc.empty_polls() >= 3 || now - fd_eject_at >= uint64_t(1.6 * opt.cpu_hz))) {
         fd_pending_on = false;
-        fdc.insert(std::move(fd_pending), fd_pending_wp);
+        fdc.insert(std::move(fd_pending), fd_pending_wp, fd_pending_dirty);
         fd_pending.clear();
+        fd_pending_dirty = false;
         fd_eject_at = 0;
         irq1_update();
         fd_inserted();
@@ -1509,6 +1545,18 @@ void Board::eject_disk()
     p_->irq1_update();
 }
 std::string Board::take_midi_out() { std::string s; s.swap(p_->midi_out); return s; }
+void Board::clear_host_inputs()
+{
+    p_->ain.clear();
+    p_->ain_primed = false;
+    p_->ain_last[0] = p_->ain_last[1] = 0;
+    for (int k = 0; k < 2; ++k) {
+        p_->serial_in[k].clear();
+        p_->serial_pos[k] = 0;
+        p_->serial_next[k] = 0;
+    }
+    p_->midi_out.clear();
+}
 void Board::serial_input(const std::string &bytes, int port) { p_->serial_in[port == 1 ? 1 : 0] += bytes; }
 size_t Board::serial_pending(int port) const { const int k = port == 1 ? 1 : 0; return p_->serial_in[k].size() - p_->serial_pos[k]; }
 void Board::set_midi_in_speed(unsigned factor) { p_->midi_in_speed = factor ? factor : 1; }
@@ -1523,9 +1571,9 @@ void Board::monitor_input(const std::string &keys, double at_ms)
     for (char c : keys) p_->monitor_in.emplace_back(at, c);
     p_->monitor_active = true;
 }
-const std::vector<uint8_t> &Board::disk_image() const { return p_->fdc.image(); }
-bool Board::disk_dirty() const { return p_->fdc.dirty(); }
-void Board::disk_clean() { p_->fdc.clear_dirty(); }
+const std::vector<uint8_t> &Board::disk_image() const { return p_->fd_pending_on ? p_->fd_pending : p_->fdc.image(); }
+bool Board::disk_dirty() const { return p_->fd_pending_on ? p_->fd_pending_dirty : p_->fdc.dirty(); }
+void Board::disk_clean() { if (p_->fd_pending_on) p_->fd_pending_dirty = false; else p_->fdc.clear_dirty(); }
 uint8_t Board::fdc_control() const { return p_->fdc.control(); }
 uint16_t Board::latch(int index) const { return p_->led_latch[index & 15]; }
 
@@ -1546,13 +1594,14 @@ size_t Board::audio_take(int16_t *out, size_t frames, int16_t *aux)
     p_->audio_head += n * 2;
     if (p_->audio_head == p_->audio.size()) { p_->audio.clear(); p_->audio_head = 0; }
     if (p_->aux_out) {                    // (AsgnOut L&R and the board's outputs for the same frames)
-        const size_t want = n * kAuxChannels, have = std::min(want, p_->aux_audio.size() - p_->aux_head);
+        const size_t avail_aux = p_->aux_head < p_->aux_audio.size() ? p_->aux_audio.size() - p_->aux_head : 0;
+        const size_t want = n * kAuxChannels, have = std::min(want, avail_aux);
         if (aux) {
-            std::memcpy(aux, p_->aux_audio.data() + p_->aux_head, have * 2);
+            if (have) std::memcpy(aux, p_->aux_audio.data() + p_->aux_head, have * 2);
             std::fill(aux + have, aux + want, int16_t(0));
         }
         p_->aux_head += have;
-        if (p_->aux_head == p_->aux_audio.size()) { p_->aux_audio.clear(); p_->aux_head = 0; }
+        if (p_->aux_head >= p_->aux_audio.size()) { p_->aux_audio.clear(); p_->aux_head = 0; }
     } else if (aux)
         std::fill(aux, aux + n * kAuxChannels, int16_t(0));
     return n;
@@ -1598,6 +1647,7 @@ void Board::run_cycles(uint64_t n)
 uint64_t Board::cycles() const { return p_->cpu->total_cycles(); }
 void Board::set_fast(bool on)
 {
+    p_->fast_mode = on;
     p_->swp.set_a4000_meg_off(on);
     if (p_->slave) p_->slave->swp.set_a4000_meg_off(on);
 }
@@ -1609,5 +1659,503 @@ uint8_t Board::read8(uint32_t a) { return p_->bus.read_byte(a); }
 void Board::write8(uint32_t a, uint8_t v) { p_->bus.write_byte(a, v); }
 uint8_t Board::onchip8(uint32_t a) { return p_->cpu->internal_r8(a); }
 uint8_t Board::slave_onchip8(uint32_t a) { return p_->slave ? p_->slave->cpu->internal_r8(a) : 0; }
+bool Board::aux_out() const { return p_->aux_out; }
+bool Board::output_mutes() const { return p_->mutes; }
+bool Board::fast() const { return p_->fast_mode; }
+unsigned Board::midi_speed() const { return p_->midi_in_speed; }
+
+namespace {
+
+constexpr char kBoardStateMagic[8] = {'A', '4', 'K', 'S', 'T', 'A', 'T', '\0'};
+constexpr uint32_t kBoardStateVersion = 1;
+constexpr uint8_t kSwpBackendSmu2000 = 1;
+constexpr uint32_t kChipStateVersion = 18;
+constexpr size_t kBoardStateHeaderSize = 64;
+constexpr uint8_t kAbiFlags = uint8_t((sizeof(void *) == 8 ? 4u : 0u) |
+                                      (std::endian::native == std::endian::big ? 8u : 0u));
+
+void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);
+}
+void put_le64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; ++i) p[i] = uint8_t(v >> (8 * i));
+}
+uint32_t get_le32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+uint64_t get_le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
+    return v;
+}
+
+template <typename Fn>
+bool sync_smu_block(rs7000lcd::StateIO &s, const char *tag, uint32_t ver, uint64_t max_bytes, Fn &&fn)
+{
+    s.tag(tag);
+    std::vector<uint8_t> blob;
+    if (s.writing()) {
+        state_io w(blob);
+        w.set_version(ver);
+        fn(w);
+        if (!w.ok()) { s.fail(std::string(tag) + ": " + w.error()); return false; }
+    }
+    s.vec(blob, max_bytes);
+    if (!s.ok()) return false;
+    if (s.reading()) {
+        state_io r(blob.data(), blob.size());
+        r.set_version(ver);
+        fn(r);
+        if (!r.ok()) { s.fail(std::string(tag) + ": " + r.error()); return false; }
+        if (r.position() != blob.size()) { s.fail(std::string(tag) + ": trailing bytes in chip block"); return false; }
+    }
+    return true;
+}
+
+template <size_t N>
+bool valid_dc_array(const double (&a)[N], double max_abs)
+{
+    for (size_t i = 0; i < N; ++i)
+        if (!std::isfinite(a[i]) || std::fabs(a[i]) > max_abs || (a[i] != 0.0 && !std::isnormal(a[i])))
+            return false;
+    return true;
+}
+
+bool valid_unit_gain(double v)
+{
+    return std::isfinite(v) && v >= 0.0 && v <= 1.0 && (v == 0.0 || std::isnormal(v));
+}
+
+uint64_t expected_swp_frames(uint64_t cycles, uint32_t cpu_hz)
+{
+    return cycles / cpu_hz * Board::kSampleRate + cycles % cpu_hz * Board::kSampleRate / cpu_hz;
+}
+
+bool wave_ram_bytes_to_simm_mb(uint64_t wave_ram_bytes, unsigned &simm_mb)
+{
+    switch (wave_ram_bytes) {
+    case 4ull << 20:   simm_mb = 0;   return true;
+    case 12ull << 20:  simm_mb = 8;   return true;
+    case 20ull << 20:  simm_mb = 16;  return true;
+    case 36ull << 20:  simm_mb = 32;  return true;
+    case 68ull << 20:  simm_mb = 64;  return true;
+    case 128ull << 20: simm_mb = 128; return true;
+    default:           return false;
+    }
+}
+
+}  // namespace
+
+bool inspect_state_header(const uint8_t *data, size_t size, StateInfo &out, std::string *err, bool verify_payload)
+{
+    out = StateInfo{};
+    auto fail = [&](const std::string &why) { if (err) *err = why; return false; };
+    if (!data || size < kBoardStateHeaderSize) return fail("saved state is too short");
+    if (std::memcmp(data, kBoardStateMagic, 8) != 0) return fail("not a saved A-Series board state");
+
+    const uint32_t ver = get_le32(data + 8);
+    if (ver != kBoardStateVersion) return fail("unsupported board state version (" + std::to_string(ver) + ")");
+    const uint32_t cpu_hz = get_le32(data + 12);
+    const uint64_t payload_bytes = get_le64(data + 16);
+    const uint64_t payload_hash = get_le64(data + 24);
+    const uint64_t master_flash_hash = get_le64(data + 32);
+    const uint64_t slave_flash_hash = get_le64(data + 40);
+    const uint64_t wave_ram_bytes = get_le64(data + 48);
+    const uint8_t flags = data[56];
+    const uint8_t dip = data[57];
+    const uint8_t slave_dip = data[58];
+    const uint8_t swp_backend = data[59];
+    const uint32_t chip_ver = get_le32(data + 60);
+
+    if (verify_payload) {
+        if (payload_bytes != uint64_t(size - kBoardStateHeaderSize)) return fail("saved state length mismatch");
+        if (fnv1a_64(data + kBoardStateHeaderSize, size_t(payload_bytes)) != payload_hash) return fail("saved state checksum mismatch");
+    }
+    if (payload_bytes == 0) return fail("saved state has empty payload");
+    if ((flags & 0xFCu) != kAbiFlags) return fail("saved on an incompatible host ABI");
+    if (swp_backend != kSwpBackendSmu2000) return fail("saved with a different SWP30 core (" + std::to_string(swp_backend) + ")");
+    if (chip_ver != kChipStateVersion) return fail("unsupported chip state version (" + std::to_string(chip_ver) + ")");
+    if (cpu_hz == 0) return fail("invalid CPU clock in saved state");
+
+    const bool want_a5000 = (flags & 1u) != 0;
+    const bool want_slave = (flags & 2u) != 0;
+    if (!want_a5000 && want_slave) return fail("invalid machine flags in saved state");
+    if (want_slave ? (slave_flash_hash == 0) : (slave_flash_hash != 0))
+        return fail("invalid slave firmware hash in saved state");
+
+    unsigned simm_mb = 0;
+    if (!wave_ram_bytes_to_simm_mb(wave_ram_bytes, simm_mb))
+        return fail("invalid sample memory size in saved state");
+
+    out.cpu_hz = cpu_hz;
+    out.dip = dip;
+    out.slave_dip = slave_dip;
+    out.a5000 = want_a5000;
+    out.has_slave = want_slave;
+    out.sample_ram_mb = simm_mb;
+    out.wave_ram_bytes = wave_ram_bytes;
+    out.master_flash_hash = master_flash_hash;
+    out.slave_flash_hash = slave_flash_hash;
+    return true;
+}
+
+bool Board::save_state(std::vector<uint8_t> &out)
+{
+    if (!p_) return false;
+    Impl &d = *p_;
+    d.start();
+    if (d.slave) d.slave_run_until(d.cpu->total_cycles());
+    d.swp_catch_up();
+
+    out.clear();
+    out.reserve(kBoardStateHeaderSize + d.dram.size() + (d.slave ? d.slave->dram.size() : 0) + (1u << 20));
+    out.resize(kBoardStateHeaderSize, 0);
+
+    rs7000lcd::StateIO s(out);
+    s.tag("master");
+    if (!sync_smu_block(s, "mmach", kChipStateVersion, 1u << 20, [&](state_io &io) { d.machine.state_sync(io); })) return false;
+    if (!sync_smu_block(s, "mcpu", kChipStateVersion, 1u << 20, [&](state_io &io) { d.cpu->state(io); })) return false;
+    s.fixed(d.sram, "SRAM");
+    s.fixed(d.dram, "DRAM");
+    s.fixed(d.iram, "IRAM");
+    if (!sync_smu_block(s, "mswp", kChipStateVersion, 4u << 20, [&](state_io &io) { d.swp.state(io); })) return false;
+
+    s.tag("board");
+    s.v(d.scsi_regs);
+    s.v(d.swp_frames);
+    s.v(d.overrun);
+    s.v(d.mutes); s.v(d.mute_dac); s.v(d.mute_shunt);
+    s.v(d.dc_x); s.v(d.dc_y);
+    s.v(d.aux_out); s.v(d.aux_dc_x); s.v(d.aux_dc_y);
+    {
+        const size_t h = std::min(d.audio_head, d.audio.size());
+        std::vector<int16_t> q(d.audio.data() + h, d.audio.data() + d.audio.size());
+        s.vec(q, uint64_t(2 * kSampleRate));
+    }
+    {
+        const size_t h = std::min(d.aux_head, d.aux_audio.size());
+        std::vector<int16_t> q;
+        if (d.aux_out) q.assign(d.aux_audio.data() + h, d.aux_audio.data() + d.aux_audio.size());
+        s.vec(q, uint64_t(kSampleRate) * kAuxChannels);
+    }
+    s.v(d.fd_eject_at); s.v(d.disk_key_at); s.v(d.disk_key_down); s.v(d.fdc_dma_dir);
+    s.v(d.disk_bytes);
+    s.v(d.monitor_active); s.v(d.monitor_ret);
+    {
+        uint64_t mn = d.monitor_in.size();
+        s.v(mn);
+        for (const auto &entry : d.monitor_in) {
+            uint64_t at = entry.first;
+            uint8_t ch = uint8_t(entry.second);
+            s.v(at); s.v(ch);
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        std::string tail = d.serial_pos[k] < d.serial_in[k].size() ? d.serial_in[k].substr(d.serial_pos[k]) : std::string();
+        s.str(tail, 4u << 20);
+        s.v(d.serial_next[k]);
+    }
+    s.v(d.midi_in_speed);
+    s.str(d.midi_out, 4u << 20);
+    s.v(d.tx_bit); s.v(d.tx_acc);
+    s.v(d.fdc_line); s.v(d.irq1_line);
+    s.v(d.key_rows); s.v(d.enc_lo); s.v(d.enc_hi); s.v(d.led_latch);
+    s.v(d.pe_sda_master);
+    s.fixed(d.dpm_mem, "DPM");
+    s.v(d.master_int); s.v(d.slave_int); s.v(d.slave_due); s.v(d.slave_cmd);
+    s.v(d.spf_reg); s.v(d.spf_words); s.v(d.spf_fifo); s.v(d.spf_head); s.v(d.spf_len); s.v(d.spf_div_cnt);
+    s.deq(d.ain, uint64_t(2 * kInputMax) + 256);
+    s.v(d.ain_primed); s.v(d.ain_last);
+
+    s.tag("periph");
+    d.lcd.state(s);
+    d.eeprom.state(s);
+    d.fdc.state(s);
+    {
+        const bool fd_has = d.fdc.has_disk();
+        const uint64_t fd_hash = fd_has ? fnv1a_64(d.fdc.image().data(), d.fdc.image().size()) : 0;
+        bool has_v = fd_has;
+        uint64_t hash_v = fd_hash;
+        s.v(has_v); s.v(hash_v);
+    }
+    d.spc.state(s);
+
+    if (d.slave) {
+        s.tag("slave");
+        if (!sync_smu_block(s, "smach", kChipStateVersion, 1u << 20, [&](state_io &io) { d.slave->machine.state_sync(io); })) return false;
+        if (!sync_smu_block(s, "scpu", kChipStateVersion, 1u << 20, [&](state_io &io) { d.slave->cpu->state(io); })) return false;
+        s.fixed(d.slave->dram, "Slave DRAM");
+        s.fixed(d.slave->iram, "Slave IRAM");
+        if (!sync_smu_block(s, "sswp", kChipStateVersion, 4u << 20, [&](state_io &io) { d.slave->swp.state(io); })) return false;
+        s.v(d.slave->uart); s.v(d.slave->thre); s.v(d.slave->led);
+    }
+
+    encode_wave_ram(d.wave_ram.data(), d.wave_ram.size(), s);
+    s.tag("end");
+    if (!s.ok()) return false;
+
+    const uint64_t payload_bytes = uint64_t(out.size() - kBoardStateHeaderSize);
+    const uint64_t payload_hash = fnv1a_64(out.data() + kBoardStateHeaderSize, size_t(payload_bytes));
+    const uint64_t slave_flash_hash = d.slave ? d.slave->flash_hash : 0;
+    const uint8_t flags = uint8_t((d.opt.a5000 ? 1u : 0u) | (d.slave ? 2u : 0u) | kAbiFlags);
+
+    uint8_t *hdr = out.data();
+    std::memcpy(hdr + 0, kBoardStateMagic, 8);
+    put_le32(hdr + 8, kBoardStateVersion);
+    put_le32(hdr + 12, d.opt.cpu_hz);
+    put_le64(hdr + 16, payload_bytes);
+    put_le64(hdr + 24, payload_hash);
+    put_le64(hdr + 32, d.flash_hash);
+    put_le64(hdr + 40, slave_flash_hash);
+    put_le64(hdr + 48, uint64_t(d.wave_ram.size()));
+    hdr[56] = flags;
+    hdr[57] = d.opt.dip;
+    hdr[58] = d.opt.slave_dip;
+    hdr[59] = kSwpBackendSmu2000;
+    put_le32(hdr + 60, kChipStateVersion);
+    return true;
+}
+
+bool Board::load_state(const uint8_t *data, size_t size, std::string *err)
+{
+    auto fail = [&](const std::string &why) { if (err) *err = why; return false; };
+    if (!p_) return fail("board is not initialised");
+
+    // Phase 1: validate header, integrity checksum, ABI, and machine configuration (zero allocations/mutations).
+    StateInfo info;
+    if (!inspect_state_header(data, size, info, err, /*verify_payload=*/true)) return false;
+
+    const uint64_t payload_bytes = uint64_t(size - kBoardStateHeaderSize);
+    const uint32_t chip_ver = kChipStateVersion;
+    Impl &cur = *p_;
+    if (info.cpu_hz != cur.opt.cpu_hz) return fail("saved with a different CPU clock");
+    if (info.a5000 != cur.opt.a5000 || info.has_slave != (cur.slave != nullptr))
+        return fail("saved for a different machine model (A4000 vs A5000)");
+    if (info.dip != cur.opt.dip || (info.a5000 && info.slave_dip != cur.opt.slave_dip))
+        return fail("saved with different DIP switch settings");
+    if (info.master_flash_hash != cur.flash_hash)
+        return fail("saved with a different master firmware");
+    const uint64_t cur_slave_hash = cur.slave ? cur.slave->flash_hash : 0;
+    if (info.slave_flash_hash != cur_slave_hash)
+        return fail("saved with a different slave firmware");
+    if (info.wave_ram_bytes != uint64_t(cur.wave_ram.size()))
+        return fail("saved with a different sample memory size");
+
+    // Phase 2: deserialize and validate into an isolated staged Impl (0-byte wave_ram; live *p_ untouched on error).
+    Options staged_opt = cur.opt;
+    staged_opt.eeprom_path.clear();  // avoid re-reading EEPROM from disk while staging
+    auto staged_ptr = std::make_unique<Impl>(this, staged_opt, /*alloc_wave_ram=*/false);
+    Impl &d = *staged_ptr;
+    d.opt.eeprom_path = cur.opt.eeprom_path;
+    d.flash = cur.flash;
+    d.flash_hash = cur.flash_hash;
+    if (cur.slave) {
+        d.slave = std::make_unique<Impl::Slave>(d);
+        d.slave->flash = cur.slave->flash;
+        d.slave->flash_hash = cur.slave->flash_hash;
+    }
+    d.start();
+
+    rs7000lcd::StateIO s(data + kBoardStateHeaderSize, size_t(payload_bytes));
+    s.tag("master");
+    if (!sync_smu_block(s, "mmach", chip_ver, 1u << 20, [&](state_io &io) { d.machine.state_sync(io); })) return fail(s.error());
+    if (!sync_smu_block(s, "mcpu", chip_ver, 1u << 20, [&](state_io &io) { d.cpu->state(io); })) return fail(s.error());
+    s.fixed(d.sram, "SRAM");
+    s.fixed(d.dram, "DRAM");
+    s.fixed(d.iram, "IRAM");
+    if (!sync_smu_block(s, "mswp", chip_ver, 4u << 20, [&](state_io &io) { d.swp.state(io); })) return fail(s.error());
+
+    s.tag("board");
+    s.v(d.scsi_regs);
+    s.v(d.swp_frames);
+    s.v(d.overrun);
+    s.v(d.mutes); s.v(d.mute_dac); s.v(d.mute_shunt);
+    s.v(d.dc_x); s.v(d.dc_y);
+    s.v(d.aux_out); s.v(d.aux_dc_x); s.v(d.aux_dc_y);
+    if (!s.ok()) return fail(s.error());
+    if (d.overrun > 65536u) return fail("invalid CPU cycle overrun");
+    if (d.swp_frames != expected_swp_frames(d.cpu->total_cycles(), d.opt.cpu_hz))
+        return fail("SWP30 frame count disagrees with CPU cycle counter");
+    if (!valid_unit_gain(d.mute_dac) || !valid_unit_gain(d.mute_shunt) ||
+        !valid_dc_array(d.dc_x, 262144.0) || !valid_dc_array(d.dc_y, 524288.0) ||
+        !valid_dc_array(d.aux_dc_x, 65536.0) || !valid_dc_array(d.aux_dc_y, 131072.0))
+        return fail("invalid audio filter or mute state");
+
+    {
+        std::vector<int16_t> q;
+        s.vec(q, uint64_t(2 * kSampleRate));
+        if (!s.ok() || (q.size() & 1u)) return fail(s.ok() ? "unaligned audio queue" : s.error());
+        d.audio = std::move(q);
+        d.audio_head = 0;
+    }
+    {
+        std::vector<int16_t> q;
+        s.vec(q, uint64_t(kSampleRate) * kAuxChannels);
+        const size_t want_aux = d.aux_out ? (d.audio.size() / 2) * kAuxChannels : 0;
+        if (!s.ok() || q.size() != want_aux) return fail(s.ok() ? "unaligned aux audio queue" : s.error());
+        d.aux_audio = std::move(q);
+        d.aux_head = 0;
+    }
+    s.v(d.fd_eject_at); s.v(d.disk_key_at); s.v(d.disk_key_down); s.v(d.fdc_dma_dir);
+    s.v(d.disk_bytes);
+    s.v(d.monitor_active); s.v(d.monitor_ret);
+    {
+        uint64_t mn = 0;
+        s.v(mn);
+        if (!s.ok() || mn > 65536u) return fail("invalid monitor input queue");
+        d.monitor_in.clear();
+        d.monitor_in.reserve(size_t(mn));
+        for (uint64_t i = 0; i < mn && s.ok(); ++i) {
+            uint64_t at = 0;
+            uint8_t ch = 0;
+            s.v(at); s.v(ch);
+            d.monitor_in.emplace_back(at, char(ch));
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        std::string tail;
+        s.str(tail, 4u << 20);
+        s.v(d.serial_next[k]);
+        if (!s.ok()) return fail(s.error());
+        d.serial_in[k] = std::move(tail);
+        d.serial_pos[k] = 0;
+    }
+    s.v(d.midi_in_speed);
+    if (!s.ok() || d.midi_in_speed == 0) return fail("invalid MIDI speed");
+    s.str(d.midi_out, 4u << 20);
+    s.v(d.tx_bit); s.v(d.tx_acc);
+    if (!s.ok() || d.tx_bit < -1 || d.tx_bit > 7) return fail("invalid MIDI TX bit state");
+    s.v(d.fdc_line); s.v(d.irq1_line);
+    s.v(d.key_rows); s.v(d.enc_lo); s.v(d.enc_hi); s.v(d.led_latch);
+    s.v(d.pe_sda_master);
+    s.fixed(d.dpm_mem, "DPM");
+    s.v(d.master_int); s.v(d.slave_int); s.v(d.slave_due); s.v(d.slave_cmd);
+    s.v(d.spf_reg); s.v(d.spf_words); s.v(d.spf_fifo); s.v(d.spf_head); s.v(d.spf_len); s.v(d.spf_div_cnt);
+    if (!s.ok() || d.spf_head >= Impl::kSpfFifoCap || d.spf_len > Impl::kSpfFifoCap) return fail("invalid SPF FIFO state");
+    s.deq(d.ain, uint64_t(2 * kInputMax) + 256);
+    if (!s.ok() || (d.ain.size() & 1u)) return fail(s.ok() ? "unaligned audio input queue" : s.error());
+    s.v(d.ain_primed); s.v(d.ain_last);
+    if (!s.ok()) return fail(s.error());
+
+    s.tag("periph");
+    d.lcd.state(s);
+    d.eeprom.state(s);
+    d.fdc.state(s);
+    bool saved_fd_has = false;
+    uint64_t saved_fd_hash = 0;
+    s.v(saved_fd_has); s.v(saved_fd_hash);
+    Mb89352::StagedTargets staged_scsi;
+    if (!d.spc.load_staged(s, staged_scsi)) return fail(s.error());
+    if (!s.ok()) return fail(s.error());
+
+    if (d.slave) {
+        s.tag("slave");
+        if (!sync_smu_block(s, "smach", chip_ver, 1u << 20, [&](state_io &io) { d.slave->machine.state_sync(io); })) return fail(s.error());
+        if (!sync_smu_block(s, "scpu", chip_ver, 1u << 20, [&](state_io &io) { d.slave->cpu->state(io); })) return fail(s.error());
+        s.fixed(d.slave->dram, "Slave DRAM");
+        s.fixed(d.slave->iram, "Slave IRAM");
+        if (!sync_smu_block(s, "sswp", chip_ver, 4u << 20, [&](state_io &io) { d.slave->swp.state(io); })) return fail(s.error());
+        s.v(d.slave->uart); s.v(d.slave->thre); s.v(d.slave->led);
+        if (!s.ok()) return fail(s.error());
+        const uint64_t mc = d.cpu->total_cycles(), sc = d.slave->cpu->total_cycles();
+        const uint64_t diff = sc >= mc ? (sc - mc) : (mc - sc);
+        if (diff > 65536u) return fail("slave CPU cycle counter out of lockstep with master");
+        d.slave->idle_loop = -1;
+    }
+
+    // Dry-run validate the entire wave_ram stream + end marker + exact EOF before mutating wave_ram or *p_.
+    const size_t wr_off = s.position();
+    if (!decode_wave_ram(nullptr, cur.wave_ram.size(), s)) return fail(s.error());
+    s.tag("end");
+    if (!s.ok()) return fail(s.error());
+    if (s.position() != size_t(payload_bytes)) return fail("saved state has trailing bytes");
+
+    // Phase 3: infallible commit — reconcile host floppy & SCSI media, swap wave_ram, preserve pointers, re-sync IRQs.
+    {
+        const uint64_t now = d.cpu->total_cycles();
+        const bool host_pending = cur.fd_pending_on;
+        const bool host_has = !host_pending && cur.fdc.has_disk();
+        const uint64_t host_hash = host_has ? fnv1a_64(cur.fdc.image().data(), cur.fdc.image().size()) : 0;
+        const bool recent_eject = d.fd_eject_at != 0 && now >= d.fd_eject_at &&
+                                  now - d.fd_eject_at < uint64_t(1.6 * d.opt.cpu_hz) && d.fdc.empty_polls() < 3;
+        if (!host_pending && host_has == saved_fd_has && (!saved_fd_has || host_hash == saved_fd_hash)) {
+            // Exact same floppy (or both empty): adopt media verbatim so immediate re-save is byte-identical.
+            d.fdc.adopt_media_from(cur.fdc);
+        } else if (!host_pending && !host_has) {
+            // Host ejected the floppy that was mounted at save time: signal media removal.
+            d.fdc.eject();
+            d.fd_eject_at = now;
+        } else {
+            // Host has a different/modified floppy or an active swap pending: preserve dirty flag, DSKCHG, and V1.50 unmount window.
+            std::vector<uint8_t> img;
+            bool wp = false, dirty = false;
+            if (host_pending) {
+                img = std::move(cur.fd_pending);
+                wp = cur.fd_pending_wp;
+                dirty = cur.fd_pending_dirty;
+                cur.fd_pending_on = false;
+                cur.fd_pending.clear();
+                cur.fd_pending_wp = false;
+                cur.fd_pending_dirty = false;
+            } else {
+                cur.fdc.take_media(img, wp, dirty);
+            }
+            if (saved_fd_has || recent_eject) {
+                if (saved_fd_has) {
+                    d.fdc.eject();
+                    d.fd_eject_at = now;
+                }
+                d.fd_pending = std::move(img);
+                d.fd_pending_wp = wp;
+                d.fd_pending_dirty = dirty;
+                d.fd_pending_on = true;
+            } else {
+                d.fdc.insert(std::move(img), wp, dirty);
+                d.fd_inserted();
+            }
+        }
+    }
+    for (int i = 0; i < 8; ++i) d.spc.target[i] = std::move(cur.spc.target[i]);
+    d.spc.commit_targets(staged_scsi);
+
+    d.wave_ram.swap(cur.wave_ram);
+    const u32 wr_base = u32(0x2000000 - (d.wave_ram.size() >> 2));
+    d.swp.set_sample_ram_at(d.wave_ram.data(), wr_base, d.wave_ram.size());
+    if (d.slave) d.slave->swp.set_sample_ram_at(d.wave_ram.data(), wr_base, d.wave_ram.size());
+    {
+        rs7000lcd::StateIO wr_s(data + kBoardStateHeaderSize + wr_off, size_t(payload_bytes) - wr_off);
+        decode_wave_ram(d.wave_ram.data(), d.wave_ram.size(), wr_s);
+    }
+
+    // Preserve host-owned pointers and debug trace hooks.
+    d.aieb1 = cur.aieb1;
+    d.trace_pcs = std::move(cur.trace_pcs);
+    d.prof_on = cur.prof_on; d.prof_from = cur.prof_from; d.prof_to = cur.prof_to;
+    d.svc_on = cur.svc_on; d.dpm_on = cur.dpm_on;
+    d.jump_limit = cur.jump_limit; d.jump_after = cur.jump_after; d.jump_ignore = std::move(cur.jump_ignore);
+    if (d.slave && cur.slave) {
+        d.slave->trace_pcs = std::move(cur.slave->trace_pcs);
+        d.slave_traces = !d.slave->trace_pcs.empty();
+    }
+
+    d.fast_mode = false;
+    d.idle_loop = -1;
+    d.irq_raised = 0;
+    d.fdc_line = d.fdc.irq();
+    d.irq1_line = d.fdc_line || d.spc.irq();
+    d.cpu->execute_set_input(0, d.master_int ? 1 : 0);
+    d.cpu->execute_set_input(1, d.irq1_line ? 1 : 0);
+    if (d.slave) {
+        d.slave->cpu->execute_set_input(0, d.slave_int ? 1 : 0);
+        d.slave->uart_irq();
+    }
+    d.update_hook_filter();
+    p_ = std::move(staged_ptr);
+    return true;
+}
 
 }  // namespace a4000

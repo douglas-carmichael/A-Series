@@ -617,9 +617,19 @@ void test_processor_audio_input()
         }
         snrDbOut = 10.0 * std::log10(std::max(sig, 1e-18) / std::max(err, 1e-18));
     };
+    // Pace multi-step encoder moves one click every 80 ms so the firmware's fast-turn
+    // acceleration does not overshoot depending on exact sub-millisecond cycle phase.
     auto enc = [&](int index, int delta, int settleBlocks = 40) {
-        proc.push({aseries::PanelEvent::Enc, index, delta});
-        run_capture(settleBlocks, kRate, kBlock, 0.0f, nullptr);
+        const int steps = std::abs(delta);
+        if (steps == 0) {
+            run_capture(settleBlocks, kRate, kBlock, 0.0f, nullptr);
+            return;
+        }
+        const int dir = delta > 0 ? 1 : -1;
+        for (int s = 0; s < steps; ++s) {
+            proc.push({aseries::PanelEvent::Enc, index, dir});
+            run_capture(s + 1 < steps ? 8 : settleBlocks, kRate, kBlock, 0.0f, nullptr);
+        }
     };
     auto knob_push = [&](int index, int settleBlocks = 60) {
         proc.push({aseries::PanelEvent::KnobPush, index, 0});
@@ -726,7 +736,7 @@ void test_processor_audio_input()
     press(3);           // F4 (REC-EfSetup)
     enc(3, 1, 40);      // Rec Effect ON/OFF = on
     enc(0, 1, 30);      // select Effect 2
-    enc(1, 5, 50);      // Effect 2 -> 011/Noisy
+    enc(1, 11, 50);     // Effect 2 -> 011/Noisy
     press(0);           // F1 (REC-Record)
     knob_push(1, 50);   // KNOB2 -> MONITOR ON
     run_capture(20, kRate, kBlock, 0.5f, nullptr);

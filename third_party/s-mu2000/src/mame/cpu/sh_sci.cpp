@@ -806,4 +806,38 @@ void sh_sci_device::state(state_io &s)
 	s.v(m_rdr); s.v(m_tdr); s.v(m_smr); s.v(m_scr); s.v(m_ssr);
 	s.v(m_brr); s.v(m_rsr); s.v(m_tsr);
 	s.v(m_clock_event); s.v(m_clock_step); s.v(m_divider);
+	// A4000 patch: from version 18, bit-clock multiplier (set_speed)
+	if(s.version() >= 18) {
+		u32 sp = m_speed;
+		s.v(sp);
+		if(!s.writing())
+			m_speed = sp ? sp : 1;
+	} else if(!s.writing()) {
+		m_speed = 1;
+	}
+	if (!s.writing() && s.ok()) {
+		const u64 now = m_cpu->total_cycles();
+		const bool internal_clk = m_clock_mode == INTERNAL_ASYNC ||
+		                          m_clock_mode == INTERNAL_ASYNC_OUT ||
+		                          m_clock_mode == INTERNAL_SYNC_OUT;
+		const bool ext_rate_clk = m_clock_mode == EXTERNAL_RATE_ASYNC ||
+		                          m_clock_mode == EXTERNAL_RATE_SYNC;
+		if (m_tx_state < ST_IDLE || m_tx_state > ST_LAST_TICK ||
+		    m_rx_state < ST_IDLE || m_rx_state > ST_STOP ||
+		    m_tx_bit < 0 || m_tx_bit > 8 || m_rx_bit < 0 || m_rx_bit > 8 ||
+		    ((m_tx_state == ST_START || m_tx_state == ST_PARITY) && m_tx_bit != 1) ||
+		    (m_tx_state == ST_BIT && m_tx_bit < 1) ||
+		    (m_tx_state == ST_STOP && (m_tx_bit < 1 || m_tx_bit > 2)) ||
+		    (m_rx_state == ST_START && m_rx_bit != 1) ||
+		    (m_rx_state == ST_BIT && m_rx_bit < 1) ||
+		    ((m_rx_state == ST_PARITY || m_rx_state == ST_STOP) && m_rx_bit != 1) ||
+		    (m_clock_state & ~(CLK_TX | CLK_RX)) != 0 ||
+		    ((m_clock_state & CLK_TX) && m_tx_state == ST_IDLE) ||
+		    ((m_clock_state & CLK_RX) && m_rx_state == ST_IDLE) ||
+		    m_clock_mode > EXTERNAL_RATE_SYNC ||
+		    (ext_rate_clk && m_external_clock_period.is_never()) ||
+		    (m_clock_state != 0 && internal_clk && (m_clock_step == 0 || m_divider == 0)) ||
+		    (m_clock_event != 0 && now > m_clock_event && now - m_clock_event > 65536u))
+			s.fail("invalid SH SCI state");
+	}
 }

@@ -388,4 +388,16 @@ void sh_adc_device::state(state_io &s)
 	s.v(m_mode); s.v(m_channel); s.v(m_count);
 	s.v(m_analog_powered); s.v(m_adtrg);
 	s.v(m_next_event);
+	if (!s.writing() && s.ok()) {
+		auto valid_ch = [&](int ch) {
+			return ch >= 0 && ch <= m_port_mask && (ch + m_port_base) >= 0 && (ch + m_port_base) < 8;
+		};
+		const u64 now = m_cpu->total_cycles();
+		if ((m_mode & COUNTED) != 0 || (m_start_mode & COUNTED) != 0 ||
+		    !valid_ch(m_channel) || !valid_ch(m_start_channel) || !valid_ch(m_end_channel) ||
+		    ((m_mode & DUAL) && !valid_ch(m_channel + 1)) ||
+		    ((m_start_mode & DUAL) && !valid_ch(m_start_channel + 1)) ||
+		    (m_next_event != 0 && now > m_next_event && now - m_next_event > 65536u))
+			s.fail("invalid SH ADC state");
+	}
 }

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -52,7 +53,14 @@ int main()
     CHECK(fs::file_size(dir / "PROGS" / "PGM1.A3P") == 5000);
     CHECK(slurp(dir / "Drums" / "SNARE.WAV") == "new");         // the host's own folder spelling is kept
     CHECK(fs::file_size(dir / "Kick A.wav") == 70000);         // unchanged, under its long name
-    CHECK(!fs::exists(dir / "KICKA~1.WAV"));
+    // scan directory entries rather than fs::exists() so NTFS 8.3 short-name aliases for "Kick A.wav" don't false-positive
+    bool has_short = false;
+    for (const auto &de : fs::directory_iterator(dir)) {
+        std::string n = de.path().filename().string();
+        for (char &c : n) c = char(std::toupper(static_cast<unsigned char>(c)));
+        if (n == "KICKA~1.WAV") has_short = true;
+    }
+    CHECK(!has_short);
 
     // a disk the A4000 formatted: a partition table and a boot sector, neither with the 0x55AA signature
     {

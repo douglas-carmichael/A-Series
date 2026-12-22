@@ -350,13 +350,28 @@ void test_atomic_file_write(const fs::path &dir)
     std::thread w1(writer, std::cref(v1));
     std::thread w2(writer, std::cref(v2));
     std::thread reader([&] {
+        std::vector<uint8_t> got;
+        char buf[8192];
         while (!done.load(std::memory_order_acquire) || reads.load(std::memory_order_relaxed) == 0) {
-            std::ifstream in(target, std::ios::binary);
-            if (!in.good()) {
+            bool opened = false;
+            got.clear();
+            {
+                std::ifstream in(target, std::ios::binary);
+                if (in.good()) {
+                    opened = true;
+                    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+                        const auto n = in.gcount();
+                        if (n > 0)
+                            got.insert(got.end(),
+                                       reinterpret_cast<const uint8_t *>(buf),
+                                       reinterpret_cast<const uint8_t *>(buf) + n);
+                    }
+                }
+            }   // close handle before verifying/sleeping so Windows MoveFileExW is not blocked across sleep
+            if (!opened) {
                 std::this_thread::yield();
                 continue;
             }
-            std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             assert(got == v1 || got == v2);
             reads.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)

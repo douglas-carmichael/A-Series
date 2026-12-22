@@ -29,12 +29,14 @@
 #include <vector>
 
 #include "AdcIn.h"
+#include "AudioTransition.h"
 #include "DacModel.h"
 #include "EepromSync.h"
 #include "EncMidi.h"
 #include "Media.h"
+#include "StateStore.h"
 
-namespace a4000 { class Board; }
+namespace a4000 { class Board; struct StateInfo; }
 
 namespace aseries {
 
@@ -84,6 +86,7 @@ public:
     // ---- juce::AudioProcessor ----
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void setNonRealtime(bool isNonRealtime) noexcept override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -114,10 +117,33 @@ public:
     Settings settings() const;
     void set_settings(const Settings& s, bool reboot);  // saved; reboot: the machine is built again
     void restart();                                     // power cycle (keeps the disks)
+
+    // ---- per-instance machine override & DAW state persistence (message thread / Settings) ----
+    struct StateStatus {
+        bool missing_dir_warn = false;                  // disk save fell back inline (project_dir unset/missing/unwritable)
+        bool missing_file_warn = false;                 // recalled project referenced a missing .asst file
+        juce::String state_file;                        // active or last-referenced .asst basename
+        juce::String note;                              // diagnostic detail for tooltips
+    };
+    bool active_a5000() const { return inst_a5000_.load(); }
+    int active_simm() const { return inst_simm_.load(); }
+    void set_instance_machine(bool a5000, int simm_mb, bool save_global_default = true);
+    int state_threshold_mb() const { return state_threshold_mb_.load(); }
+    void set_state_threshold_mb(int mb);
+    juce::String project_dir() const;
+    void set_project_dir(const juce::String& dir);
+    bool can_recover_missing_state() const;
+    juce::String missing_state_file() const;
+    void dismiss_missing_state();
+    bool recover_missing_state();
+    StateStatus state_status() const;
+    uint64_t engine_gen() const { return gen_.load(); }
+    uint32_t ui_state_seq() const { return ui_state_seq_.load(); }
     void push(const PanelEvent& e);
     std::vector<PanelEvent> take_events();
     void pull(PanelOut& out, uint32_t have_seq) const;  // copies what changed
     std::atomic<double> master_vol{0.7}, rec_vol{0.5};  // the panel's knobs (saved with the project)
+    std::atomic<int> state_gen{0};                      // counts the project states loaded (an open editor looks at it)
     std::atomic<int> editor_width{0};                   // the window's width (saved with the project)
 
     // ---- the disks (the file browser's FILES and DRIVES pages; every one keeps what the A4000 writes to it)
@@ -194,6 +220,7 @@ public:
     look::Look fb_look() const { return {fb_contrast.load(), fb_hue.load(), fb_inv.load()}; }
     void set_look(bool fb, look::Look l);
     void remember_look();                              // the current look into the settings file: the start of new instances
+    void remember_layout();                            // the window sizes (the panel, the editor's and Settings' windows, their Size) for new instances
     std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1280}, ed_h{820}, ed_size{100};
     std::atomic<int> ed_split{46};                     // the editor: how much of its height the map has (%)
     std::atomic<int> set_size{0};                      // Settings' window: its Size in % (0: as the panel, the first time)
@@ -207,7 +234,7 @@ private:
     struct Engine;
     using Command = std::function<void(Engine&)>;
     void start_boot();
-    void stop_engine();
+    void stop_engine(bool fade_live_audio = true);
     void boot_main(Settings s, uint64_t gen);
     void run_slice(Engine& e, double seconds, std::vector<float>* audio, juce::MidiBuffer* midi_out);
     void apply_inputs(Engine& e);
@@ -224,7 +251,14 @@ private:
     void open_internal();                              // INTERNAL found (or made) and locked for this instance (boot thread)
     bool take_internal(int n);
     void release_internal();
-    void use_internal(int n);                          // the project's INTERNAL n (setStateInformation)
+    void select_internal(int n);                       // the project's INTERNAL n (setStateInformation; file opened on boot thread)
+    static void prepare_engine_buffers(Engine& e, double host_rate, int host_block);
+    static void clear_engine_audio_queues(Engine& e);
+    static bool is_valid_plugin_state(const a4000::StateInfo& info, std::string* err = nullptr);
+    static bool compress_state_gzip(const uint8_t* data, size_t size, juce::MemoryBlock& out);
+    static bool decompress_state_if_gzip(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string* err = nullptr);
+    static bool load_validated_snapshot(const uint8_t* data, size_t size, std::shared_ptr<const std::vector<uint8_t>>& out_raw,
+                                        a4000::StateInfo& out_info, std::string& err);
     juce::File backup_dir() const;                     // where INTERNAL's backups go: the library (else the settings folder)
     void ed_tick(Engine& e);                            // the editor's key script and bulk box (thread running the machine)
     bool ed_screen(Engine& e, const std::string& what);
@@ -239,16 +273,44 @@ private:
     std::atomic<bool> a5000_{false};
     std::atomic<int> turbo_req_{0};
     std::atomic<bool> loading_{false};
+    struct RtFadeGuard {
+        Processor& proc;
+        bool armed = false;
+        RtFadeGuard(Processor& p, bool enable);
+        ~RtFadeGuard();
+        RtFadeGuard(const RtFadeGuard&) = delete;
+        RtFadeGuard& operator=(const RtFadeGuard&) = delete;
+    };
+    int64_t active_window_ms() const noexcept;
+    int64_t fade_wait_ms() const noexcept;
+    bool want_fast(const Engine& e) const noexcept;
     bool fast_now(Engine& e);                           // run ahead now? (thread running the machine)
 
-    // the audio thread's own: the sound around blocks with no sound (fade out from the last sample, back in where it starts again)
-    bool au_quiet_ = false;
-    float au_last_[2] = {};
-    int au_fade_in_ = 0;
-    bool au_fade_wait_ = false;
-    double au_hold_until_ = 0;
+    static constexpr int kDacChannels = 12;
+    // the audio thread's own: 12-channel 15 ms C2 Quintic fader & wait-free MIDI ring while eng_m_ is contended
+    AudioFader<kDacChannels> fader_;
+    RtMidiRing rt_midi_ring_;
+    uint64_t au_eng_gen_ = 0;
+    bool bypass_flush_ = false;
+    std::atomic<int> rt_fade_refs_{0};
+    std::atomic<bool> rt_audio_quiet_{true};
+    std::atomic<bool> writeback_{true};
+    std::atomic<bool> fast_load_{true};
+    std::atomic<bool> non_rt_{false};
     mutable std::mutex settings_m_;
     Settings settings_;
+
+    // per-instance hardware configuration and DAW state persistence (never nest state_m_ inside eng_m_ or vice versa)
+    std::atomic<bool> inst_a5000_{true};
+    std::atomic<int> inst_simm_{128};
+    std::atomic<int> state_threshold_mb_{kStateThresholdNever};
+    std::atomic<uint32_t> ui_state_seq_{0};
+    mutable std::mutex state_m_;
+    juce::String project_dir_;
+    juce::String state_file_;
+    juce::String missing_state_file_;
+    std::shared_ptr<const std::vector<uint8_t>> pending_state_;
+    StateStatus state_status_;
 
     std::atomic<Status> status_{Status::Idle};
     juce::String status_msg_, note_;
@@ -289,17 +351,17 @@ private:
     EepromSync eeprom_sync_;
     bool eeprom_write_failed_ = false;                 // guarded by EepromSync::flush() serialization
 
-    double host_rate_ = 44100;
+    std::atomic<double> host_rate_{44100.0};
+    std::atomic<int> host_block_{512};
     // the output DAC model (Settings::dac_model): designed for the host's rate in prepareToPlay, run by the audio thread; the main
     // pair and the 10 aux channels (in step) through one filter
-    static constexpr int kDacChannels = 12;
     std::atomic<bool> dac_model_{true};
 public:
     EncMidi enc_midi;                                  // right-click an encoder: MIDI learn (EncMidi.h); the panel starts it
     void flush_enc_midi();                             // (message thread) a new assignment goes into the settings file
 private:
     dacmodel::Resampler dac_;
-    const void* dac_eng_ = nullptr;                    // the engine dac_ last ran for (a new one: its history cleared)
+    uint64_t dac_gen_ = 0;                             // the engine generation dac_ last ran for (a new one: its history cleared)
     bool dac_was_on_ = false;
     std::vector<float> dac_in_;                        // the fifo, a channel after another
     std::atomic<int64_t> last_block_ms_{0};

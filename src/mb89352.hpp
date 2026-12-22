@@ -23,6 +23,8 @@
 
 #include "scsi_disk.hpp"
 
+namespace rs7000lcd { class StateIO; }
+
 namespace a4000 {
 
 class Mb89352 {
@@ -91,6 +93,15 @@ public:
     uint64_t next_event(uint64_t now) const { return select_due_ ? select_due_ : (xfer_ && xfer_dma_) ? now + 2000 : 0; }
     int own_id() const { return id_; }                               // as the firmware set it (SelfID on DISK-Setup)
     bool irq() const { return (reg_[1] & 0x01) && ints_; }          // SCTL bit 0 = interrupt enable
+    // Staged target states parsed during load before committing into host-attached ScsiDisk instances.
+    struct StagedTargets {
+        uint8_t mask = 0;
+        ScsiDisk::ProtoState proto[8];
+    };
+    void state(rs7000lcd::StateIO &s);
+    // Failure-atomic staged load: validates SPC and target protocol states without touching host targets.
+    bool load_staged(rs7000lcd::StateIO &s, StagedTargets &out);
+    void commit_targets(const StagedTargets &st);
 
 private:
     uint8_t reg_[16] = {};

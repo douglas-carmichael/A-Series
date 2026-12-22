@@ -131,6 +131,7 @@ struct PanelView::Impl {
     juce::String list_dir;
     juce::int64 repeat_at = 0;                          // the up / down keys repeat while held
 
+    juce::String lib_dir_seen;                         // the library folder the list was made with
     juce::StringArray lib_seen;                        // the floppy library the list was made with
     juce::String shown_note;                           // last processor note already shown in the footer
     int art_model = -1;                                // the artwork shown: 1 the A5005 (black), 0 the A4004 (blue)
@@ -139,7 +140,8 @@ struct PanelView::Impl {
     {
         pot_doc[0] = lunasvg::Document::loadFromData(BinaryData::pot_master_svg, size_t(BinaryData::pot_master_svgSize));
         pot_doc[1] = lunasvg::Document::loadFromData(BinaryData::pot_rec_svg, size_t(BinaryData::pot_rec_svgSize));
-        load_art(proc.settings().a5000);
+        load_art(proc.active_a5000());
+        lib_dir_seen = proc.settings().library;
     }
     // Settings' Select A4004 / A5005: the A5000 shows the A5005 panel, the A4000 the A4004's (tools/capture_plugin_art.js)
     void load_art(bool a5)
@@ -252,7 +254,7 @@ struct PanelView::Impl {
     juce::File fold_here()
     {
         const juce::File root = folder();
-        if (root == juce::File()) return {};
+        if (root == juce::File()) { fold_dir = juce::File(); return {}; }
         if (fold_dir == juce::File() || !(fold_dir == root || fold_dir.isAChildOf(root)) || !fold_dir.isDirectory()) fold_dir = root;
         return fold_dir;
     }
@@ -310,7 +312,19 @@ struct PanelView::Impl {
         const juce::File root = folder();
         if (root == juce::File()) return {};
         if (in_recent) return "/" + root.getFileName() + "/RECENT";
-        return "/" + root.getFileName() + (fold_dir == root ? juce::String() : "/" + fold_dir.getRelativePathFrom(root).replaceCharacter('\\', '/'));
+        const bool at_root = fold_dir == juce::File() || fold_dir == root || !fold_dir.isAChildOf(root);
+        return "/" + root.getFileName() + (at_root ? juce::String() : "/" + fold_dir.getRelativePathFrom(root).replaceCharacter('\\', '/'));
+    }
+    void reset_library_view(const juce::String& lib)
+    {
+        lib_dir_seen = lib;
+        fold_dir = folder();
+        in_recent = false;
+        fold_focus.clear();
+        items.clear();
+        plans.clear();
+        if (fb_view == View::Files) cur = top = 0;
+        refresh_list(true);
     }
     void refresh_list(bool force)
     {
@@ -367,8 +381,7 @@ struct PanelView::Impl {
                 Settings set = im.proc.settings();
                 set.library = d.getFullPathName();
                 im.proc.set_settings(set, false);
-                im.fold_dir = d; im.in_recent = false; im.cur = im.top = 0;
-                im.refresh_list(true);
+                im.reset_library_view(set.library);
                 sp->repaint();
             });
             return;
@@ -571,7 +584,9 @@ PanelView::~PanelView() = default;
 
 void PanelView::resized() { m_->layout(getWidth(), getHeight()); }
 
-void PanelView::timerCallback()
+void PanelView::timerCallback() { sync_from_processor(); }
+
+void PanelView::sync_from_processor()
 {
     Impl& m = *m_;
     const auto st = m.proc.status();
@@ -585,9 +600,14 @@ void PanelView::timerCallback()
     if (m.stale()) dirty = true;
     m.proc.flush_enc_midi();
     if (const int le = m.proc.enc_midi.learning(); le != m.learn_seen || le >= 0) { m.learn_seen = le; dirty = true; }   // (the ring blinks)
-    if (const Settings set = m.proc.settings(); int(set.a5000) != m.art_model || set.floppy_lib != m.lib_seen) {
-        if (int(set.a5000) != m.art_model) m.load_art(set.a5000);
-        if (set.floppy_lib != m.lib_seen) { m.lib_seen = set.floppy_lib; m.refresh_list(true); }
+    const bool want_a5 = m.proc.active_a5000();
+    if (const Settings set = m.proc.settings(); int(want_a5) != m.art_model || set.floppy_lib != m.lib_seen || set.library != m.lib_dir_seen) {
+        if (int(want_a5) != m.art_model) m.load_art(want_a5);
+        if (set.library != m.lib_dir_seen)
+            m.reset_library_view(set.library);
+        else if (set.floppy_lib != m.lib_seen)
+            m.refresh_list(true);
+        m.lib_seen = set.floppy_lib;
         dirty = true;
     }
     if (const uint32_t ls = m.proc.look_seq.load(); ls != m.look_seen) {   // Settings: the displays' contrast, hue, INV
@@ -606,6 +626,16 @@ void PanelView::timerCallback()
     m.refresh_list(false);
     if (dirty || juce::Time::getMillisecondCounter() - m.note_t < 5100) repaint();
 }
+
+juce::String PanelView::browser_path() const { return m_->fold_path(); }
+
+juce::String PanelView::browser_selected_label() const
+{
+    const auto& items = m_->items;
+    return m_->cur >= 0 && m_->cur < int(items.size()) ? items[size_t(m_->cur)].label : juce::String();
+}
+
+int PanelView::browser_item_count() const { return int(m_->items.size()); }
 
 void PanelView::paint(juce::Graphics& g)
 {

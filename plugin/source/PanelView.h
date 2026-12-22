@@ -32,6 +32,11 @@ public:
     bool keyPressed(const juce::KeyPress&) override;
     bool keyStateChanged(bool isKeyDown) override;
 
+    void sync_from_processor();                        // pull processor state / settings (also run by the timer)
+    juce::String browser_path() const;                 // FILES header path (empty when no library folder is set)
+    juce::String browser_selected_label() const;       // currently highlighted browser row label
+    int browser_item_count() const;
+
 private:
     void timerCallback() override;
     struct Impl;

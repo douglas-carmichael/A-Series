@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <bit>
 #include <chrono>
@@ -688,10 +689,19 @@ void swp30_device::streaming_block::read_8c(memory_access<25, 2, -2, ENDIANNESS_
 		const u32 mode  = (m_address >> 25) & 3;
 		const u32 scale = (m_address >> 27) & 7;
 		const s32 limit = max_value[scale];
-		s32 spos =  m_dpcm_pos;
+		s32 spos = m_dpcm_pos;
+		const s32 target = m_pos + 4;
+		if(spos > target || s64(target) - s64(spos) > 0x1000004) {
+			// Guard against mid-steal format changes or corrupted snapshots spinning across 2^32 steps.
+			val0 = m_dpcm_s0;
+			val1 = m_dpcm_s1;
+			val2 = m_dpcm_s2;
+			val3 = m_dpcm_s3;
+			return;
+		}
 		base_address += spos >> 2;
 		u32 cv = wave.read_dword(base_address);
-		while(spos != m_pos + 4) {
+		while(spos != target) {
 			u8 input = cv >> ((spos & 3) << 3);
 			dpcm_step(input, mode, scale, limit);
 			spos++;
@@ -1591,6 +1601,7 @@ void swp30_device::envelope_block::clear()
 	m_release_glo = 0;
 	m_envelope_level = 0x3fff;
 	m_envelope_mode = RELEASE;
+	m_declick_prev = 0x3fff;
 }
 
 void swp30_device::envelope_block::keyon()
@@ -2059,7 +2070,15 @@ void swp30_device::awm2_step(std::array<s32, 0x40> &samples_per_chan)
 // もとは MAME の address_space / drccache / stream_alloc を組み立てていた。
 swp30_device::swp30_device()
 {
+	// Zero-fill POD block arrays and meg_state storage so padding bytes stay deterministic in saved states.
+	std::memset(m_streaming.data(), 0, sizeof(m_streaming));
+	std::memset(m_filter.data(), 0, sizeof(m_filter));
+	std::memset(m_iir1.data(), 0, sizeof(m_iir1));
+	std::memset(m_envelope.data(), 0, sizeof(m_envelope));
+	std::memset(m_lfo.data(), 0, sizeof(m_lfo));
+	std::memset(m_mixer.data(), 0, sizeof(m_mixer));
 	m_meg_storage = std::make_unique<meg_state>();
+	std::memset(m_meg_storage.get(), 0, sizeof(meg_state));
 	m_meg = m_meg_storage.get();
 	m_meg->m_swp = this;
 	m_meg->reset();
@@ -4935,8 +4954,11 @@ void swp30_device::run_sample(s32 &left, s32 &right)
 			for(int c = 0; c != A4000_OUTS; c++)
 				v[c] = s32(m_a4000_dc[c] + (float(v[c]) - m_a4000_dc[c]) * g);
 		} else
-			for(int c = 0; c != A4000_OUTS; c++)
+			for(int c = 0; c != A4000_OUTS; c++) {
 				m_a4000_dc[c] += (float(v[c]) - m_a4000_dc[c]) * (1.0f / 4096);
+				if(std::fabs(m_a4000_dc[c]) < 1e-30f)
+					m_a4000_dc[c] = 0.0f;
+			}
 		for(int c = 0; c != 4; c++)
 			m_adc[c] = v[c];
 		for(int c = 0; c != 16; c++)
@@ -5213,6 +5235,7 @@ void swp30_device::sample_step()
 //   m_sintab / m_program_cache / m_wave_cache …… ROM と読み口。変わらない
 //   m_buf ……………………………………………… 1 サンプルの間しか持たない置き場
 //   m_dbg_* ………………………………………… 調べもの用の数え上げ
+// Callers needing failure atomicity across the whole chip must load into a fresh swp30_device (as Board::load_state does).
 void swp30_device::state(state_io &s)
 {
 	s.tag("swp30");
@@ -5223,18 +5246,85 @@ void swp30_device::state(state_io &s)
 	{
 		u32 n = u32(m_reverb_ram.size());
 		s.v(n);
-		if (!s.writing())
-			m_reverb_ram.resize(n);
+		if (!s.writing() && (!s.ok() || n != m_reverb_ram.size())) {
+			s.fail("reverb RAM size mismatch");
+			return;
+		}
 		s.mem(m_reverb_ram.data(), m_reverb_ram.size() * sizeof(u16));
 	}
 
-	s.stdarr(m_streaming);
+	auto check_bool_byte = [](const u8 *base, size_t off) -> bool { return base[off] <= 1u; };
+
+	if (s.writing()) {
+		s.stdarr(m_streaming);
+	} else {
+		std::vector<u8> raw(sizeof(m_streaming));
+		s.mem(raw.data(), raw.size());
+		if (!s.ok()) return;
+		for (size_t i = 0; i < m_streaming.size(); ++i) {
+			const u8 *el = raw.data() + i * sizeof(streaming_block);
+			if (!check_bool_byte(el, offsetof(streaming_block, m_first)) ||
+			    !check_bool_byte(el, offsetof(streaming_block, m_finetune_active)) ||
+			    !check_bool_byte(el, offsetof(streaming_block, m_done))) {
+				s.fail("invalid SWP30 streaming bool");
+				return;
+			}
+		}
+		std::array<streaming_block, 0x40> tmp_stream;
+		std::memcpy(tmp_stream.data(), raw.data(), raw.size());
+		for (const auto &sb : tmp_stream) {
+			if (sb.m_pos_dec < 0 || sb.m_pos_dec >= 0x8000 ||
+			    sb.m_loop_size < 0 || sb.m_loop_size > 0xffffff ||
+			    sb.m_pos < -0x1000001 || sb.m_pos > 0x2000000) {
+				s.fail("invalid SWP30 streaming state");
+				return;
+			}
+			if (!sb.m_done && (sb.m_address >> 30) == 3 && !(sb.m_loop & 0x80000000)) {
+				const s64 diff = s64(sb.m_pos) + 4 - s64(s32(sb.m_dpcm_pos));
+				if (diff < 0 || diff > 0x1000004) {
+					s.fail("invalid SWP30 DPCM position");
+					return;
+				}
+			}
+		}
+		m_streaming = tmp_stream;
+	}
 	s.stdarr(m_filter);
 	s.stdarr(m_iir1);
-	s.stdarr(m_envelope);
-	s.stdarr(m_lfo);
+	if (s.writing()) {
+		s.stdarr(m_envelope);
+	} else {
+		std::array<envelope_block, 0x40> tmp_env;
+		s.stdarr(tmp_env);
+		if (!s.ok()) return;
+		for (const auto &e : tmp_env) {
+			if (e.m_envelope_mode > envelope_block::RELEASE ||
+			    e.m_envelope_level < 0 || e.m_envelope_level > 0x3fff) {
+				s.fail("invalid SWP30 envelope state");
+				return;
+			}
+		}
+		m_envelope = tmp_env;
+	}
+	if (s.writing()) {
+		s.stdarr(m_lfo);
+	} else {
+		std::vector<u8> raw(sizeof(m_lfo));
+		s.mem(raw.data(), raw.size());
+		if (!s.ok()) return;
+		for (size_t i = 0; i < m_lfo.size(); ++i) {
+			const u8 *el = raw.data() + i * sizeof(lfo_block);
+			if (!check_bool_byte(el, offsetof(lfo_block, m_pitch_mode)) ||
+			    el[offsetof(lfo_block, m_type)] > 3u) {
+				s.fail("invalid SWP30 LFO state");
+				return;
+			}
+		}
+		std::memcpy(m_lfo.data(), raw.data(), raw.size());
+	}
 	s.stdarr(m_mixer);
-	m_mix_dirty[0] = m_mix_dirty[1] = ~u64(0);
+	if (!s.writing())
+		m_mix_dirty[0] = m_mix_dirty[1] = ~u64(0);
 	s.stdarr(m_melo);
 	s.stdarr(m_meli);
 	s.stdarr(m_adc);
@@ -5245,10 +5335,57 @@ void swp30_device::state(state_io &s)
 		// 読み戻した側が「保存した側の機械」を指してしまい、乱数もリバーブ
 		// RAM も別の機械のものを触りに行く。写したあとに繋ぎ直す
 		swp30_device *keep = m_meg->m_swp;
-		if (s.writing())
+		if (s.writing()) {
 			m_meg->m_swp = nullptr;   // 保存の中には入れない
-		s.v(*m_meg);
-		m_meg->m_swp = keep;
+			s.v(*m_meg);
+			m_meg->m_swp = keep;
+		} else {
+			std::vector<u8> raw(sizeof(meg_state));
+			s.mem(raw.data(), raw.size());
+			if (!s.ok()) return;
+			const u8 *base = raw.data();
+			for (size_t i = 0; i < 0x180; ++i) {
+				const u8 *d = base + offsetof(meg_state, m_decoded) + i * sizeof(meg_state::decoded);
+				if (!check_bool_byte(d, offsetof(meg_state::decoded, m1_expand)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, m2_from_m)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, dr_from_r)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, no_noise)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, memw)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, index)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, t_write)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, t_from_p)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, mem_use_index)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, index2)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, mem_use_index2)) ||
+				    !check_bool_byte(d, offsetof(meg_state::decoded, mem_table))) {
+					s.fail("invalid SWP30 MEG decoded bool");
+					return;
+				}
+			}
+			for (size_t k = 0; k < 3; ++k) {
+				if (!check_bool_byte(base, offsetof(meg_state, m_index_active) + k) ||
+				    !check_bool_byte(base, offsetof(meg_state, m_memw_active) + k) ||
+				    !check_bool_byte(base, offsetof(meg_state, m_memr_active) + k)) {
+					s.fail("invalid SWP30 MEG pipeline bool");
+					return;
+				}
+			}
+			auto tmp = std::make_unique<meg_state>();
+			std::memcpy(tmp.get(), raw.data(), sizeof(meg_state));
+			tmp->m_swp = keep;
+			if (tmp->m_delay_3 >= 3u || tmp->m_delay_2 >= 2u ||
+			    tmp->m_pc >= 0x180u || tmp->m_program_address >= 0x180u) {
+				s.fail("invalid SWP30 MEG index");
+				return;
+			}
+			for (size_t k = 0; k < 3; ++k) {
+				if (tmp->m_mw_reg[k] >= 0x40u || tmp->m_rw_reg[k] >= 0x80u) {
+					s.fail("invalid SWP30 MEG write-back register");
+					return;
+				}
+			}
+			*m_meg = *tmp;
+		}
 	}
 	s.v(m_meg_program_changed);
 	if (!s.writing())
@@ -5262,7 +5399,19 @@ void swp30_device::state(state_io &s)
 	// 版 6 から: MEG の印（分岐と乗算器の第 1 入力の選び方 2 が使う）と 2 つ目の idx（doc/upstream.md の 29・32）
 	if(s.version() >= 6) {
 		s.v(m_meg_flag_n); s.v(m_meg_flag_z);
-		s.stdarr(m_meg_ix2_value); s.stdarr(m_meg_ix2_act); s.v(m_meg_ram_index2);
+		s.stdarr(m_meg_ix2_value);
+		if (s.writing()) {
+			s.stdarr(m_meg_ix2_act);
+		} else {
+			decltype(m_meg_ix2_act) tmp_act = {};
+			s.stdarr(tmp_act);
+			if (!s.ok()) return;
+			for (u8 act : tmp_act) {
+				if (act > 1u) { s.fail("invalid SWP30 MEG ix2 flag"); return; }
+			}
+			m_meg_ix2_act = tmp_act;
+		}
+		s.v(m_meg_ram_index2);
 	} else if(!s.writing()) {
 		m_meg_flag_n = m_meg_flag_z = false;
 		m_meg_ix2_value.fill(0); m_meg_ix2_act.fill(0); m_meg_ram_index2 = 0;
@@ -5320,5 +5469,161 @@ void swp30_device::state(state_io &s)
 	} else if(!s.writing()) {
 		for(int i = 0; i < 0x40; i++)
 			m_filter2_cur[i] = filter_block::filter_2_target(m_filter[i].m_filter_2_a);
+	}
+	// A4000 patch: from version 18, MEG flag history (RS7000 patch 14) and A4000 mute / ramp / effect-queue state
+	if(s.version() >= 18) {
+		if(s.writing()) {
+			bool meg_off = false;  // host fast-forward shortcut is transient and never persisted
+			s.stdarr(m_meg_flag_hist);
+			s.v(m_revram_enable_fw);
+			s.v(meg_off);
+			s.v(m_a4000_clear_bits);
+			s.v(m_a4000_clear_end);
+			s.v(m_a4000_meg_hold);
+			s.v(m_a4000_open);
+			s.arr(m_a4000_dc);
+			s.arr(m_melo_late);
+			s.v(m_a4000_n);
+			u32 qn = u32(m_a4000_q.size());
+			s.v(qn);
+			for(u32 i = 0; i < qn && s.ok(); i++) {
+				s.v(m_a4000_q[i].first);
+				s.v(m_a4000_q[i].second);
+			}
+			s.stdarr(m_a4000_voltarget);
+			s.arr(m_a4000_volramp);
+			s.stdarr(m_a4000_route_off);
+			u32 rn = u32(m_a4000_const_ramps.size());
+			s.v(rn);
+			for(u32 i = 0; i < rn && s.ok(); i++) {
+				s.v(m_a4000_const_ramps[i].idx);
+				s.v(m_a4000_const_ramps[i].from);
+				s.v(m_a4000_const_ramps[i].left);
+			}
+		} else {
+			decltype(m_meg_flag_hist) flag_hist = {};
+			decltype(m_revram_enable_fw) revram_enable_fw = 0;
+			bool meg_off = false;
+			decltype(m_a4000_clear_bits) clear_bits = 0;
+			decltype(m_a4000_clear_end) clear_end = 0;
+			bool meg_hold = false;
+			decltype(m_a4000_open) open = 0.0f;
+			float dc[A4000_OUTS] = {};
+			s32 melo_late[16] = {};
+			decltype(m_a4000_n) a4000_n = 0;
+			u32 qn = 0;
+			s.stdarr(flag_hist);
+			s.v(revram_enable_fw);
+			s.v(meg_off);
+			s.v(clear_bits);
+			s.v(clear_end);
+			s.v(meg_hold);
+			s.v(open);
+			s.arr(dc);
+			s.arr(melo_late);
+			s.v(a4000_n);
+			s.v(qn);
+			if(!s.ok() || qn > 65536u) {
+				if(s.ok()) s.fail("invalid A4000 effect queue size");
+				return;
+			}
+			decltype(m_a4000_q) q(qn);
+			for(u32 i = 0; i < qn && s.ok(); i++) {
+				s.v(q[i].first);
+				s.v(q[i].second);
+				if(s.ok() && q[i].first >= 0x1000u) {
+					s.fail("invalid A4000 effect queue address");
+					return;
+				}
+			}
+			decltype(m_a4000_voltarget) voltarget = {};
+			u64 volramp[2] = {};
+			decltype(m_a4000_route_off) route_off = {};
+			u32 rn = 0;
+			s.stdarr(voltarget);
+			s.arr(volramp);
+			s.stdarr(route_off);
+			s.v(rn);
+			if(!s.ok() || rn > 0x180u) {
+				if(s.ok()) s.fail("invalid A4000 const ramp count");
+				return;
+			}
+			decltype(m_a4000_const_ramps) cr(rn);
+			for(u32 i = 0; i < rn && s.ok(); i++) {
+				s.v(cr[i].idx);
+				s.v(cr[i].from);
+				s.v(cr[i].left);
+				if(s.ok() &&
+				   (cr[i].idx < 0 || cr[i].idx >= 0x180 ||
+				    cr[i].left <= 0 || cr[i].left > A4000_CONST_RAMP)) {
+					s.fail("invalid A4000 const ramp entry");
+					return;
+				}
+			}
+			if(!s.ok())
+				return;
+			if(!std::isfinite(open) || open < 0.0f || open > 1.0f ||
+			   (open != 0.0f && !std::isnormal(open))) {
+				s.fail("invalid A4000 mute phase");
+				return;
+			}
+			for(int c = 0; c < A4000_OUTS; c++) {
+				const float lim = (c < 4) ? 262144.0f : 134217728.0f;
+				if(!std::isfinite(dc[c]) || std::fabs(dc[c]) > lim ||
+				   (dc[c] != 0.0f && !std::isnormal(dc[c]))) {
+					s.fail("invalid A4000 DC level");
+					return;
+				}
+			}
+			// Commit staged v18 fields only after all checks pass.
+			m_meg_flag_hist = flag_hist;
+			m_revram_enable_fw = revram_enable_fw;
+			m_a4000_meg_off = false;
+			m_a4000_clear_bits = clear_bits;
+			m_a4000_clear_end = clear_end;
+			m_a4000_meg_hold = meg_hold;
+			m_a4000_open = open;
+			std::copy(std::begin(dc), std::end(dc), std::begin(m_a4000_dc));
+			std::copy(std::begin(melo_late), std::end(melo_late), std::begin(m_melo_late));
+			m_a4000_n = a4000_n;
+			m_a4000_q = std::move(q);
+			m_a4000_voltarget = voltarget;
+			m_a4000_volramp[0] = volramp[0];
+			m_a4000_volramp[1] = volramp[1];
+			m_a4000_route_off = route_off;
+			m_a4000_const_ramps = std::move(cr);
+			m_a4000_route_pending = 0;
+			for(int mix = 0; mix < 0x80; mix++)
+				for(int k = 0; k < 3; k++)
+					if(m_a4000_route_off[mix][k])
+						m_a4000_route_pending++;
+			m_a4000_flushing = false;
+			m_meg_idle_primed = false;
+			m_meg_const_gen++;
+			m_meg_off_gen++;
+		}
+	} else if(!s.writing()) {
+		m_meg_flag_hist.fill(0);
+		m_revram_enable_fw = m_revram_enable;
+		m_a4000_meg_off = false;
+		m_a4000_clear_bits = 0;
+		m_a4000_clear_end = 0;
+		m_a4000_meg_hold = false;
+		m_a4000_open = 1.0f;
+		std::fill(std::begin(m_a4000_dc), std::end(m_a4000_dc), 0.0f);
+		std::fill(std::begin(m_melo_late), std::end(m_melo_late), 0);
+		m_a4000_n = 0;
+		m_a4000_q.clear();
+		for(auto &t : m_a4000_voltarget)
+			t.fill(0);
+		m_a4000_volramp[0] = m_a4000_volramp[1] = 0;
+		for(auto &r : m_a4000_route_off)
+			r.fill(0);
+		m_a4000_route_pending = 0;
+		m_a4000_const_ramps.clear();
+		m_a4000_flushing = false;
+		m_meg_idle_primed = false;
+		m_meg_const_gen++;
+		m_meg_off_gen++;
 	}
 }

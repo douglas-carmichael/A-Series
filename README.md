@@ -25,6 +25,15 @@ A-Series has two modes: A4004 & A5005 which respectively emulate each device. A5
 
 *...shameless plug: if you appreciate this emulator, [check out my music](https://involucija.bandcamp.com/album/katalit).*
 
+## Quick start (plug-in)
+
+1. Put the firmware (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5005) in a folder of its own.
+2. Download the zip for your system from [Releases](../../releases) and copy the plug-in to your plug-ins folder (the README.txt inside says where). Rescan plug-ins in your host.
+3. Load **A-Series** as an instrument. If you only want to use it as an audio effects processort, load **A-Series FX** instead.
+4. In Settings, choose the firmware folder. After the sampler boots, pick **A4004** or **A5005** under Machine.
+5. Click the panel keys, or send it MIDI. Use the FILES browser to load a floppy image, zip or WAV, then load it with DISK.
+6. To save, use INTERNAL, the hard disk that is always there: DISK, F5, knob 1 to 1, knob 2 MOUNT on.
+
 ## The file and drive browsers
 
 <p>

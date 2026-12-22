@@ -413,4 +413,11 @@ void sh2_device::state(state_io &s)
 	sh_common_execution::state(s);
 	s.v(m_test_irq); s.v(m_internal_irq_vector); s.v(m_nmi_line_state);
 	s.v(m_cpu_off); s.arr(m_irq_line_state);
+	if (!s.writing()) {
+		if (s.ok() && (m_internal_irq_vector < 0 || m_internal_irq_vector >= 256)) {
+			s.fail("invalid SH2 internal IRQ vector");
+			return;
+		}
+		jit_flush();
+	}
 }

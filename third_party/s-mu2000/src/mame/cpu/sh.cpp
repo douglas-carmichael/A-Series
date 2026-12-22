@@ -20,6 +20,7 @@ void sh_common_execution::device_start()
 {
 	/* allocate the implementation-specific state from the full cache */
 	// S-MU2000: DRC の drc_cache ではなく、素のメンバを指す
+	std::memset(&m_sh2_state_storage, 0, sizeof(m_sh2_state_storage));
 	m_sh2_state = &m_sh2_state_storage;
 
 	save_item(NAME(m_sh2_state->pc));
@@ -1887,4 +1888,11 @@ void sh_common_execution::state(state_io &s)
 	// 見ているので、写し忘れると戻した瞬間から予定が全部ずれる
 	s.v(m_total_cycles);
 	s.v(m_cycles_this_run);
+	if (!s.writing() && s.ok()) {
+		if (m_cycles_this_run != 0 || m_sh2_state->icount != 0 ||
+		    (m_sh2_state->pending_irq & ~0xffffu) != 0 ||
+		    m_sh2_state->internal_irq_level < -1 || m_sh2_state->internal_irq_level > 15 ||
+		    m_sh2_state->irqline < -1 || m_sh2_state->irqline >= 16)
+			s.fail("invalid SH core execution state");
+	}
 }

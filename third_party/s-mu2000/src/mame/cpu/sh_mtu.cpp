@@ -546,4 +546,17 @@ void sh_mtu_channel_device::state(state_io &s)
 	s.v(m_last_clock_update); s.v(m_event_time);
 	s.v(m_phase); s.v(m_counter_cycle);
 	s.v(m_counter_incrementing); s.v(m_channel_active);
+	if (!s.writing() && s.ok()) {
+		const u64 now = m_cpu->total_cycles();
+		if (m_tgr_clearing < TGR_CLEAR_EXT || m_tgr_clearing >= m_tgr_count ||
+		    m_clock_type < CHAIN || m_clock_type > DIV_4096 ||
+		    m_clock_divider < 0 || m_clock_divider > 12 ||
+		    m_phase >= (1u << m_clock_divider) ||
+		    m_counter_cycle == 0 || m_counter_cycle > 0x10000u ||
+		    !m_counter_incrementing ||
+		    m_last_clock_update > now ||
+		    (!m_channel_active && m_event_time != 0) ||
+		    (m_event_time != 0 && now > m_event_time && now - m_event_time > 65536u))
+			s.fail("invalid SH MTU channel state");
+	}
 }

@@ -274,6 +274,15 @@ on**. A FAT16 hard-disk image (no partition table) then shows as a volume (its l
 MODE SELECT 2048, READ block 16 (ISO9660 volume descriptor) and block 8. A plain ISO9660 disc is not listed as a volume; a real A-series / Akai
 sample CD image is needed to go further.
 
+**The list is made once [V, V2 firmware].** Correction to the above: the bus is scanned the first time a DISK page asks, not every time DISK mode is
+entered.  The scan (0x130E68 -> 0x18585C: a select and an INQUIRY for ids 0-7, about 5 s of machine time) is run by 0x15D508 only while the word at
+**0x16B1A88** is 0; it then sets the word to 1, and DISK-Disk / PgmLoad / SmpLoad answer from the list in RAM from then on.  A CD put on the bus
+after that stays out of the list until a reset (the same when it is taken off: it stays in).  The page's own state reset (0x15D2CA, on event 0x10000)
+clears the word; nothing in the DISK pages, PLAY / DISK key presses or the MOUNT knob does.  Clearing the word by hand (two bytes) with the CD
+attached makes the next page entry or redraw scan again and list it (tried: CD at id 4 added while DISK-Disk was up; MOUNT stays on for a CD that
+was mounted before).  The plugin does that when a CD or hard-disk image is mounted or taken out while running (`scsi_rescan`), after checking the
+three code words that address the flag (0x15D378, 0x15D52C, 0x15D6C8).  An image attached while the scan is under way (its ~5 s) can still be missed.
+
 Not tried yet: saving (Command Save needs a destination folder chosen through its pages), so the write paths of both SCSI and floppy are untested.
 
 ## 13. Round 9: the SWP30B, sound (2026-11-16)

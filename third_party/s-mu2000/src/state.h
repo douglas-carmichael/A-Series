@@ -38,6 +38,7 @@ public:
 	u32 version() const { return m_version; }
 	void set_version(u32 v) { m_version = v; }
 	bool ok() const      { return m_ok; }
+	size_t position() const { return m_out ? m_out->size() : m_at; }
 	const std::string &error() const { return m_err; }
 
 	// 生のバイト列。書くときは足し、読むときは埋める
@@ -55,6 +56,20 @@ public:
 			}
 			std::memcpy(p, m_in + m_at, n);
 			m_at += n;
+		}
+	}
+
+	// bool は 0 / 1 として読み書きし、不正な値で未定義動作を起こさない
+	void v(bool &x)
+	{
+		u8 b = x ? 1 : 0;
+		raw(&b, 1);
+		if (!m_out && m_ok) {
+			if (b > 1) {
+				fail("invalid bool value");
+				return;
+			}
+			x = (b != 0);
 		}
 	}
 
@@ -85,7 +100,8 @@ public:
 	void tag(const char *name)
 	{
 		char buf[8] = {};
-		std::strncpy(buf, name, sizeof(buf) - 1);
+		for (size_t i = 0; i < sizeof(buf) - 1 && name[i] != '\0'; ++i)
+			buf[i] = name[i];
 		char got[8];
 		std::memcpy(got, buf, sizeof(got));
 		raw(got, sizeof(got));
@@ -96,7 +112,6 @@ public:
 		}
 	}
 
-private:
 	void fail(const char *why)
 	{
 		m_ok = false;
@@ -104,6 +119,7 @@ private:
 			m_err = why;
 	}
 
+private:
 	std::vector<u8> *m_out = nullptr;
 	const u8 *m_in = nullptr;
 	size_t m_len = 0, m_at = 0;
