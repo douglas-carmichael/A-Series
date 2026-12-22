@@ -233,7 +233,8 @@ void Processor::load_settings()
     ed_h = pf.getIntValue("ui_ed_h", 820);
     ed_size = pf.getIntValue("ui_ed_size", 100);
     set_size = pf.getIntValue("ui_set_size", 0);
-    ui_dark = pf.getBoolValue("ui_dark", false);
+    // (0.7.8 had only light and dark)
+    theme_choice::set(pf.getValue("editor_theme", pf.getBoolValue("ui_dark", false) ? "Bauhaus Dark" : "Bauhaus Light"), pf.getValue("theme_folder"));
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
@@ -252,8 +253,15 @@ void Processor::remember_layout()
     pf.setValue("ui_ed_h", ed_h.load());
     pf.setValue("ui_ed_size", ed_size.load());
     pf.setValue("ui_set_size", set_size.load());
-    pf.setValue("ui_dark", ui_dark.load());
+    pf.setValue("editor_theme", theme_choice::name());
+    pf.setValue("theme_folder", theme_choice::folder());
     pf.saveIfNeeded();
+}
+
+juce::File Processor::theme_folder() const
+{
+    const juce::String f = theme_choice::folder();
+    return juce::File::isAbsolutePath(f) ? juce::File(f) : settings_dir().getChildFile("Themes");
 }
 
 void Processor::remember_look()
@@ -759,6 +767,7 @@ void Processor::boot_main(Settings s, uint64_t gen)
     o.eeprom_path = settings_dir().getChildFile(o.a5000 ? "a5000_settings.eep" : "a4000_settings.eep").getFullPathName().toStdString();
     o.sample_ram_mb = unsigned(normalize_simm_mb(s.simm));
     o.fast_floppy = true;
+    o.jit = true;                                      // the SH-2s translated to machine code (the interpreter where that is not allowed, as on iOS)
     e->a5000 = o.a5000;
     e->simm = int(o.sample_ram_mb);
     e->gen = gen;

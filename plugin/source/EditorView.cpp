@@ -22,11 +22,11 @@ namespace {
 
 const juce::String ELLIPSIS = juce::String::fromUTF8("…");
 
-struct Page { const char* title; const char* group; bool program; };   // group: the parameter tables' name for it
-const Page PAGES[] = {{"Mapping", "Mapping", false}, {"Pitch", "Pitch", false}, {"Filter", "Filter", false}, {"Amplitude", "Amplitude", false}, {"LFO", "LFO", false},
-    {"Wave", "Wave", false}, {"Output", "Output", false}, {"Controls", "Controls", false}, {"In this program", "In this program", false},
-    {"Program", "Program", true}, {"Effects", "Effects", true}, {"Program LFO", "Program LFO", true}, {"Program controls", "Program controls", true},
-    {"AD input", "AD input", true}, {"MIDI", "MIDI", true}};
+struct Page { const char* title; const char* group; bool program; const char* brief = nullptr; };   // brief: the short name   // group: the parameter tables' name for it
+const Page PAGES[] = {{"Mapping", "Mapping", false}, {"Pitch", "Pitch", false}, {"Filter", "Filter", false}, {"Amplitude", "Amplitude", false, "Amp"}, {"LFO", "LFO", false},
+    {"Wave", "Wave", false}, {"Output", "Output", false}, {"Controls", "Controls", false, "Modulation"}, {"In this program", "In this program", false, "Offsets"},
+    {"Program", "Program", true, "Settings"}, {"Effects", "Effects", true}, {"Program LFO", "Program LFO", true}, {"Program controls", "Program controls", true, "Controllers"},
+    {"AD input", "AD input", true, "Audio in"}, {"MIDI", "MIDI", true}};
 
 juce::Colour page_colour(const juce::String& group)
 {
@@ -319,9 +319,13 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             const auto& it = items[size_t(row)];
             const bool cur = it.type == 20 && it.name.startsWith(juce::String(m.model.prog)) && !m.model.prog.empty();
             const juce::Colour c = it.type == 20 ? th::PROGRAM : it.type == 17 ? th::BANK : th::SAMPLE;
-            if (selected || cur) { g.setColour(th::dark_now ? c.withAlpha(cur ? 0.3f : 0.2f) : juce::Colour(0xFFF3E3A6)); g.fillRect(4, 0, w - 8, h); }
-            g.setColour(th::LINE);
-            g.fillRect(8, h - 1, w - 16, 1);
+            if (th::style().filled_panels) {
+                if (selected || cur) { g.setColour(c.withAlpha(cur ? 0.26f : 0.18f)); g.fillRoundedRectangle(4, 1, float(w) - 8, float(h) - 2, 4); }
+            } else {
+                if (selected || cur) { g.setColour(th::style().dark ? c.withAlpha(cur ? 0.3f : 0.2f) : th::LIST_SELECTED); g.fillRect(4, 0, w - 8, h); }
+                g.setColour(th::LINE);
+                g.fillRect(8, h - 1, w - 16, 1);
+            }
             g.setColour(it.dim ? th::FAINT : th::TEXT);
             g.setFont(th::ui(13, cur));
             const int nw = it.note.isEmpty() ? 0 : std::min(90, th::ui(11.5f).getStringWidth(it.note) + 8);
@@ -367,7 +371,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             auto r = getLocalBounds();
             auto t = r.removeFromTop(36).reduced(4, 0);
             const int w = t.getWidth() / 3;
-            for (auto& b : tabs) b.setBounds(t.removeFromLeft(w).reduced(0, 3));
+            for (auto& b : tabs) b.setBounds(t.removeFromLeft(w).reduced(0, th::style().underline_tabs ? 0 : 3));
             search.setBounds(r.removeFromTop(38).reduced(8, 6));
             import.setBounds(r.removeFromBottom(42).reduced(8, 7));
             list.setBounds(r);
@@ -375,8 +379,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         void paint(juce::Graphics& g) override
         {
             g.fillAll(th::BAR);
-            g.setColour(th::EDGE);
-            g.fillRect(getWidth() - 2, 0, 2, getHeight());
+            if (!th::style().filled_panels) { g.setColour(th::EDGE); g.fillRect(getWidth() - 2, 0, 2, getHeight()); }
             if (!items.empty()) return;
             g.setColour(th::DIM);
             g.setFont(th::ui(13));
@@ -389,7 +392,8 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         explicit Split(Impl& im) : m(im) { setMouseCursor(juce::MouseCursor::UpDownResizeCursor); setRepaintsOnMouseActivity(true); setTitle("Drag to resize"); }
         void paint(juce::Graphics& g) override
         {
-            g.setColour(isMouseOverOrDragging() ? th::TEXT : th::DIM);
+            const bool soft = th::style().soft_buttons;
+            g.setColour(isMouseOverOrDragging() ? (soft ? th::DIM : th::TEXT) : (soft ? th::LINE : th::DIM));
             g.fillRoundedRectangle(float(getWidth()) / 2 - 22, float(getHeight()) / 2 - 1.5f, 44, 3, 1.5f);
         }
         void mouseDrag(const juce::MouseEvent& e) override
@@ -405,7 +409,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     WaveView wave{*this};
     KeysView keys{*this};
     Split split{*this};
-    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy"}, paste{"Paste"}, files{"File" + ELLIPSIS}, live{"Live FX" + ELLIPSIS}, theme{"Dark mode"}, fit{"All keys"}, zoom_zones{"Fit zones"};
+    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy"}, paste{"Paste"}, files{"File" + ELLIPSIS}, live{"Live FX" + ELLIPSIS}, fit{"All keys"}, zoom_zones{"Fit zones"};
     juce::ComboBox prog_box, size_box;
     std::vector<std::unique_ptr<juce::TextButton>> upper_tabs, page_tabs;
     struct PageBody : juce::Component {} body;
@@ -415,6 +419,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     juce::Rectangle<int> r_top, r_utabs, r_ptabs, r_status, r_meter, r_zone, r_prog_label;
     std::vector<std::pair<juce::Rectangle<int>, juce::String>> tab_groups;
     int title_w = 280;
+    int worn = -1;                                     // the theme choice's generation the view is dressed for
     float level[2] = {};
     std::array<uint32_t, 4> notes_seen{};
     juce::TooltipWindow tips{&view, 600};
@@ -424,20 +429,16 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
 
     Impl(EditorView& v, Processor& p) : EditorHost(p), view(v)
     {
-        th::set_dark(Processor::ui_dark);
-        lnf.apply();
+        dress();
         view.setLookAndFeel(&lnf);
         for (juce::Component* c : {(juce::Component*)&browser, (juce::Component*)&map, (juce::Component*)&table, (juce::Component*)&wave, (juce::Component*)&keys, (juce::Component*)&split,
                                    (juce::Component*)&read, (juce::Component*)&undo_b, (juce::Component*)&redo_b, (juce::Component*)&prev, (juce::Component*)&next, (juce::Component*)&copy,
-                                   (juce::Component*)&paste, (juce::Component*)&files, (juce::Component*)&live, (juce::Component*)&theme, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
+                                   (juce::Component*)&paste, (juce::Component*)&files, (juce::Component*)&live, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
             view.addAndMakeVisible(c);
         vp.setViewedComponent(&body, false);
         vp.setScrollBarsShown(true, false);
         vp.setScrollBarThickness(10);
         read.getProperties().set("primary", true);
-        theme.setButtonText(th::dark_now ? "Light mode" : "Dark mode");
-        theme.setTooltip("The editor's colours: the light page or the dark one");
-        theme.onClick = [this] { Processor::ui_dark = !Processor::ui_dark; proc.remember_layout(); restyle(); };
         read.setTooltip("Read the programs, samples and banks in the sampler (the sound pauses meanwhile)");
         read.onClick = [this] { history.clear(); model.read_all(); };
         undo_b.onClick = [this] { undo(); };
@@ -465,6 +466,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         zoom_zones.onClick = [this] { fit_zones(); };
         for (const char* t : {"Keymap", "Zones", "Waveform"}) add_tab(upper_tabs, t, th::SAMPLE, [this, t] { set_upper(t); });
         for (const auto& pg : PAGES) add_tab(page_tabs, pg.title, page_colour(pg.group), [this, t = pg.title] { set_page(t); });
+        name_tabs();
         model.on_change = [this] { refresh(); };
         model.on_status = [this](const juce::String& t, bool b) { status_text = t; busy = b; view.repaint(r_status); };
         body.addMouseListener(this, true);
@@ -482,19 +484,35 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         vp.setViewedComponent(nullptr, false);
         view.setLookAndFeel(nullptr);
     }
-    // the palette in force into everything that holds a colour (also when another instance's editor changed it)
+    // the theme in force into everything that holds a colour or a size (also when another instance's editor changed it)
     void restyle()
     {
-        th::set_dark(Processor::ui_dark);
-        lnf.apply();
-        theme.setButtonText(th::dark_now ? "Light mode" : "Dark mode");
+        dress();
+        name_tabs();
         browser.search.setTextToShowWhenEmpty("Search", th::FAINT);
         browser.search.applyColourToAllText(th::TEXT);
         built.clear();                                 // (the page's controls hold their colour)
         view.sendLookAndFeelChange();
+        browser.resized();
+        layout();
         refresh();
         if (auto* w = view.findParentComponentOfClass<juce::ResizableWindow>()) w->setBackgroundColour(th::BG);
         view.repaint();
+    }
+    void dress()
+    {
+        worn = theme_choice::generation;
+        th::use_theme(theme_choice::name(), proc.theme_folder());
+        lnf.apply();
+    }
+    void name_tabs()                                   // the tabs' names and colours, which are the theme's
+    {
+        const auto accent = [](juce::Button& b, juce::Colour c) { b.getProperties().set("accent", juce::int64(c.getARGB())); };
+        for (auto& b : upper_tabs) accent(*b, th::SAMPLE);
+        for (size_t i = 0; i < page_tabs.size(); i++) {
+            accent(*page_tabs[i], page_colour(PAGES[i].group));
+            page_tabs[i]->setButtonText(th::style().short_names && PAGES[i].brief ? PAGES[i].brief : PAGES[i].title);
+        }
     }
     void add_tab(std::vector<std::unique_ptr<juce::TextButton>>& to, const char* name, juce::Colour c, std::function<void()> fn)
     {
@@ -881,7 +899,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     void build_page()
     {
         const std::string k = page_key();
-        for (auto& b : page_tabs) { b->getProperties().set("on", b->getButtonText() == page); b->repaint(); }
+        for (size_t i = 0; i < page_tabs.size(); i++) { page_tabs[i]->getProperties().set("on", page == PAGES[i].title); page_tabs[i]->repaint(); }
         for (auto& b : upper_tabs) { b->getProperties().set("on", b->getButtonText() == upper); b->repaint(); }
         if (k == built) return;
         built = k;
@@ -1416,7 +1434,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     void mouseExit(const juce::MouseEvent&) override { hint({}); }
     void timerCallback() override
     {
-        if (th::dark_now != Processor::ui_dark) restyle();
+        if (worn != theme_choice::generation) restyle();
         std::array<uint32_t, 4> now{};
         for (int k = 0; k < 128; k++) if (proc.note_held(k)) now[size_t(k >> 5)] |= 1u << (k & 31);
         if (now != notes_seen) { notes_seen = now; keys.repaint(); if (map.isVisible()) map.repaint(); }
@@ -1435,30 +1453,33 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     void layout()
     {
         auto r = view.getLocalBounds();
-        r_top = r.removeFromTop(58);
+        const th::Theme& st = th::style();
+        r_top = r.removeFromTop(st.marks_header ? 58 : 50);
         r_status = r.removeFromBottom(24);
         browser.setBounds(r.removeFromLeft(232));
         {
-            auto t = r_top.withTrimmedTop(6).reduced(10, 11);
-            title_w = 90 + th::display(26).getStringWidth("PROGRAMS AND SAMPLES");
-            if (title_w > view.getWidth() - (live.isVisible() ? 800 : 710)) title_w = 80;   // (no room: the three marks alone)
+            auto t = st.marks_header ? r_top.withTrimmedTop(6).reduced(10, 11) : r_top.reduced(10, 10);
+            title_w = 200;
+            if (st.marks_header) {
+                title_w = 90 + th::display(26).getStringWidth("PROGRAMS AND SAMPLES");
+                if (title_w > view.getWidth() - (live.isVisible() ? 700 : 610)) title_w = 80;   // (no room: the three marks alone)
+            }
             t.removeFromLeft(title_w - 10);
             prev.setBounds(t.removeFromLeft(28)); t.removeFromLeft(4);
-            prog_box.setBounds(t.removeFromLeft(170)); t.removeFromLeft(4);
+            prog_box.setBounds(t.removeFromLeft(st.marks_header ? 170 : 200)); t.removeFromLeft(4);
             next.setBounds(t.removeFromLeft(28)); t.removeFromLeft(16);
             undo_b.setBounds(t.removeFromLeft(58)); t.removeFromLeft(4);
             redo_b.setBounds(t.removeFromLeft(58));
             if (live.isVisible()) { t.removeFromLeft(12); live.setBounds(t.removeFromLeft(76)); }
             read.setBounds(t.removeFromRight(120)); t.removeFromRight(8);
-            size_box.setBounds(t.removeFromRight(100)); t.removeFromRight(8);
-            theme.setBounds(t.removeFromRight(96)); t.removeFromRight(14);
+            size_box.setBounds(t.removeFromRight(100)); t.removeFromRight(14);
             r_meter = t.removeFromRight(std::min(120, std::max(0, t.getWidth() - 10)));
         }
         const int up = std::clamp(view.getHeight() * proc.ed_split.load() / 100, 230, std::max(230, view.getHeight() - 230)) - r_top.getBottom();
         auto u = r.removeFromTop(up);
-        r_utabs = u.removeFromTop(40);
+        r_utabs = u.removeFromTop(st.underline_tabs ? 36 : 40);
         auto ut = r_utabs.reduced(8, 0);
-        for (auto& b : upper_tabs) b->setBounds(ut.removeFromLeft(92).reduced(0, 4));
+        for (auto& b : upper_tabs) b->setBounds(ut.removeFromLeft(92).reduced(0, st.underline_tabs ? 0 : 4));
         auto tools = r_utabs.reduced(8, 5);
         zoom_zones.setBounds(tools.removeFromRight(84)); tools.removeFromRight(6);
         fit.setBounds(tools.removeFromRight(76));
@@ -1475,14 +1496,32 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         table.setVisible(t);
         wave.setVisible(w);
         split.setBounds(r.removeFromTop(9));
+        tab_groups.clear();
+        if (st.one_tab_row) {
+            // the tabs' widths by their names; the program's pages on a second line when they do not fit
+            const juce::Font f = th::ui(13, true);
+            int need = 24 + 176 + 16;
+            for (auto& b : page_tabs) need += f.getStringWidth(b->getButtonText()) + 16;
+            const bool two = need > r.getWidth();
+            r_ptabs = r.removeFromTop(two ? 62 : 34);
+            int x = r_ptabs.getX() + 8, y = r_ptabs.getY();
+            for (size_t i = 0; i < page_tabs.size(); i++) {
+                if (i && PAGES[i].program != PAGES[i - 1].program) { if (two) { x = r_ptabs.getX() + 8; y += 31; } else x += 24; }
+                const int bw = f.getStringWidth(page_tabs[i]->getButtonText()) + (two ? 20 : 16);
+                page_tabs[i]->setBounds(x, y, bw, two ? 31 : 34);
+                x += bw;
+            }
+            auto cp = r_ptabs.withHeight(34).reduced(8, 4);
+            files.setBounds(cp.removeFromRight(48)); cp.removeFromRight(4);
+            paste.setBounds(cp.removeFromRight(56)); cp.removeFromRight(4);
+            copy.setBounds(cp.removeFromRight(56));
+        } else {
         // the pages' tabs, as the page has them: a row for the sample's and one for the whole program's, each under its name; a row that
         // does not fit goes on to the next line, and copy / paste / file sit at the end of the last (or on their own)
-        {
             constexpr int TH = 34;
             const juce::Font f = th::ui(13, true);
             const int left = r.getX() + 8, right = r.getRight() - 8, top = r.getY() + 2;
             int x = left, y = top;
-            tab_groups.clear();
             for (size_t i = 0; i < page_tabs.size(); i++) {
                 if (i == 0 || PAGES[i].program != PAGES[i - 1].program) {
                     if (i) { x = left; y += TH; }
@@ -1548,6 +1587,14 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         g.fillRect(r_utabs);
         g.fillRect(r_ptabs);
         g.fillRect(r_status);
+        if (!th::style().marks_header) {
+            g.setColour(th::TEXT);
+            g.setFont(th::ui(17, true));
+            g.drawText("A-Series", 14, 0, 80, r_top.getHeight(), juce::Justification::centredLeft);
+            g.setColour(th::DIM);
+            g.setFont(th::ui(12.5f));
+            g.drawText(proc.is_a5000() ? "A5005 editor" : "A4004 editor", 92, 1, 100, r_top.getHeight(), juce::Justification::centredLeft);
+        } else {
         // the page's head: the ink bar, the three marks, the title
         g.setColour(th::TEXT);
         g.fillRect(0, 0, view.getWidth(), 6);
@@ -1565,11 +1612,12 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             g.setFont(th::display(26));
             g.drawText("PROGRAMS AND SAMPLES", 78, 6, title_w - 80, r_top.getHeight() - 6, juce::Justification::centredLeft);
         }
+        }
         // the output's level, -48 dB to full
         for (int c = 0; c < 2; c++) {
             const auto r = r_meter.toFloat().withHeight(5).translated(0, float(r_meter.getHeight()) / 2 - 7 + 9 * float(c));
             const float db = level[c] > 0 ? 20 * std::log10(level[c]) : -100.0f, w = std::clamp((db + 48) / 48, 0.0f, 1.0f);
-            g.setColour(th::LINE);
+            g.setColour(th::METER);
             g.fillRoundedRectangle(r, 2);
             g.setColour(db > -0.5f ? th::WARN : th::AMP);
             g.fillRoundedRectangle(r.withWidth(r.getWidth() * w), 2);
@@ -1587,14 +1635,22 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         // the tab rows' names, the whole program's marked red; the rules above and below
         for (const auto& [r, t] : tab_groups) {
             const bool p = t == "Whole program";
-            if (p) { g.setColour(juce::Colour(0xFFD52A1E)); g.fillRect(r.getX(), r.getY(), 6, r.getHeight()); }
+            if (p) { g.setColour(th::WARN); g.fillRect(r.getX(), r.getY(), 6, r.getHeight()); }
             g.setColour(th::DIM);
             g.setFont(th::display(16));
             g.drawText(t.toUpperCase(), r.withTrimmedLeft(p ? 12 : 0), juce::Justification::centredLeft);
         }
-        g.setColour(th::EDGE);
-        g.fillRect(r_ptabs.getX(), r_ptabs.getBottom() - 2, r_ptabs.getWidth(), 2);
-        g.fillRect(r_status.getX(), r_status.getY(), r_status.getWidth(), 1);
+        if (th::style().one_tab_row) {                 // the two groups on one line: a rule between them
+            for (size_t i = 1; i < page_tabs.size(); i++)
+                if (PAGES[i].program != PAGES[i - 1].program && page_tabs[i]->getY() == page_tabs[i - 1]->getY()) {
+                    g.setColour(th::LINE);
+                    g.fillRect((page_tabs[i - 1]->getRight() + page_tabs[i]->getX()) / 2, r_ptabs.getY() + 8, 1, r_ptabs.getHeight() - 16);
+                }
+        } else {
+            g.setColour(th::EDGE);
+            g.fillRect(r_ptabs.getX(), r_ptabs.getBottom() - 2, r_ptabs.getWidth(), 2);
+            g.fillRect(r_status.getX(), r_status.getY(), r_status.getWidth(), 1);
+        }
         g.setFont(th::ui(12));
         auto s = r_status.reduced(12, 0);
         if (busy) {

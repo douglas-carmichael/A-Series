@@ -1117,6 +1117,7 @@ struct Board::Impl::Slave {
     uint8_t led = 0;
     std::map<uint32_t, Board::Unmapped> unmapped;
     std::vector<uint32_t> trace_pcs;      // A4K_STRACEPC=hex,...
+    std::vector<uint8_t> hook_filter;     // the addresses slave_hook acts on (with no tracing on)
     bool tty_stderr = std::getenv("A4K_SLAVE_TTY") != nullptr;
     uint64_t flash_hash = 0;
 
@@ -1140,7 +1141,10 @@ struct Board::Impl::Slave {
         cpu->set_program_bus(&bus);
         cpu->sci_rx_w<0>(1);
         cpu->sci_rx_w<1>(1);
-        cpu->set_pc_hook(&Impl::slave_hook_thunk, &m, nullptr);
+        // the slave's hook has one address, its idle loop (slave_hook): the other instructions skip the call, and the JIT can run them
+        hook_filter.assign(0x400000 >> 7, 0);
+        hook_filter[0x00042F4A >> 7] |= uint8_t(1u << ((0x00042F4A >> 4) & 7));
+        cpu->set_pc_hook(&Impl::slave_hook_thunk, &m, hook_filter.data());
         if (const char *e = std::getenv("A4K_STRACEPC"))
             for (const char *q = e; *q;) { char *end; const unsigned long v = std::strtoul(q, &end, 16); if (end == q) break; trace_pcs.push_back(uint32_t(v)); q = *end ? end + 1 : end; }
     }
@@ -1320,7 +1324,7 @@ void Board::Impl::update_hook_filter()
     const bool every = !trace_pcs.empty() || prof_on || svc_on || jump_limit || slave_traces;
     const uint8_t *f = every || hook_filter.empty() ? nullptr : hook_filter.data();
     if (cpu) cpu->set_pc_hook_filter(f);
-    if (slave && slave->cpu) slave->cpu->set_pc_hook_filter(f);
+    if (slave && slave->cpu) slave->cpu->set_pc_hook_filter(every || slave->hook_filter.empty() ? nullptr : slave->hook_filter.data());
 }
 void Board::Impl::slave_run_until(uint64_t t)
 {

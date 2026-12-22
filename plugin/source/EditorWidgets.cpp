@@ -12,24 +12,24 @@ LnF::LnF() { apply(); }
 
 void LnF::apply()
 {
-    setColourScheme(dark_now ? getDarkColourScheme() : getLightColourScheme());
+    setColourScheme(style().dark ? getDarkColourScheme() : getLightColourScheme());
     setColour(juce::ComboBox::backgroundColourId, RAISED);
     setColour(juce::ComboBox::outlineColourId, EDGE);
     setColour(juce::ComboBox::textColourId, TEXT);
-    setColour(juce::ComboBox::arrowColourId, TEXT);
+    setColour(juce::ComboBox::arrowColourId, style().soft_buttons ? DIM : TEXT);
     setColour(juce::PopupMenu::backgroundColourId, RAISED);
     setColour(juce::PopupMenu::textColourId, TEXT);
     setColour(juce::PopupMenu::headerTextColourId, DIM);
     setColour(juce::PopupMenu::highlightedBackgroundColourId, HOT);
     setColour(juce::PopupMenu::highlightedTextColourId, TEXT);
-    setColour(juce::TextEditor::backgroundColourId, RAISED);
+    setColour(juce::TextEditor::backgroundColourId, FIELD);
     setColour(juce::TextEditor::textColourId, TEXT);
     setColour(juce::TextEditor::outlineColourId, EDGE);
     setColour(juce::TextEditor::focusedOutlineColourId, SAMPLE);
     setColour(juce::TextEditor::highlightColourId, SAMPLE.withAlpha(0.3f));
     setColour(juce::TextEditor::highlightedTextColourId, TEXT);
     setColour(juce::CaretComponent::caretColourId, TEXT);
-    setColour(juce::ScrollBar::thumbColourId, TEXT.withAlpha(0.35f));
+    setColour(juce::ScrollBar::thumbColourId, style().soft_buttons ? FAINT : TEXT.withAlpha(0.35f));
     setColour(juce::TextButton::textColourOffId, TEXT);
     setColour(juce::Label::textColourId, TEXT);
     setColour(juce::TooltipWindow::backgroundColourId, RAISED);
@@ -39,6 +39,21 @@ void LnF::apply()
 
 void LnF::drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
 {
+    if (style().soft_buttons) {
+        const auto r = juce::Rectangle<float>(0, 0, float(w), float(h)).reduced(0.5f);
+        g.setColour(box.isMouseOver(true) ? RAISED.brighter(0.08f) : RAISED);
+        g.fillRoundedRectangle(r, 4);
+        g.setColour(box.hasKeyboardFocus(true) ? SAMPLE : LINE);
+        g.drawRoundedRectangle(r, 4, 1);
+        juce::Path v;
+        const float vx = float(w) - 13, vy = float(h) * 0.5f;
+        v.startNewSubPath(vx - 4, vy - 2);
+        v.lineTo(vx, vy + 2);
+        v.lineTo(vx + 4, vy - 2);
+        g.setColour(DIM);
+        g.strokePath(v, juce::PathStrokeType(1.5f));
+        return;
+    }
     g.setColour(RAISED);
     g.fillRect(0, 0, w, h);
     g.setColour(box.hasKeyboardFocus(true) ? SAMPLE : EDGE);
@@ -60,6 +75,23 @@ void LnF::drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::C
 {
     const auto r = b.getLocalBounds();
     const auto& pr = b.getProperties();
+    const auto rf = r.toFloat().reduced(0.5f);
+    const juce::Colour accent = pr.contains("accent") ? juce::Colour(juce::uint32(juce::int64(pr["accent"]))) : SAMPLE;
+    if (pr["tab"] ? style().underline_tabs : style().soft_buttons) {
+        if (pr["tab"]) {
+            if (over && !pr["on"]) { g.setColour(RAISED.withAlpha(0.6f)); g.fillRoundedRectangle(rf.reduced(1, 3), 4); }
+            if (pr["on"]) { g.setColour(accent); g.fillRect(rf.getX() + 6, rf.getBottom() - 2, rf.getWidth() - 12, 2.0f); }
+        } else if (pr["primary"]) {
+            g.setColour(accent.withMultipliedBrightness(down ? 0.8f : over ? 1.1f : 1.0f).withAlpha(b.isEnabled() ? 1.0f : 0.4f));
+            g.fillRoundedRectangle(rf, 4);
+        } else if (!pr["quiet"] || over) {
+            g.setColour(down ? LINE : over ? RAISED.brighter(0.08f) : RAISED);
+            g.fillRoundedRectangle(rf, 4);
+            if (!pr["quiet"]) { g.setColour(LINE); g.drawRoundedRectangle(rf, 4, 1); }
+        }
+        if (b.hasKeyboardFocus(false)) { g.setColour(accent); g.drawRoundedRectangle(rf, 4, 1); }
+        return;
+    }
     const bool filled = pr["tab"] ? bool(pr["on"]) : bool(pr["primary"]);
     const bool hot = b.isEnabled() && (over || down);
     if (pr["quiet"] && !hot) return;
@@ -73,6 +105,12 @@ void LnF::drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::C
 void LnF::drawButtonText(juce::Graphics& g, juce::TextButton& b, bool over, bool down)
 {
     const auto& pr = b.getProperties();
+    if (pr["tab"] ? style().underline_tabs : style().soft_buttons) {
+        g.setColour((pr["primary"] ? BG : pr["tab"] && !pr["on"] ? DIM : TEXT).withMultipliedAlpha(b.isEnabled() ? 1.0f : 0.4f));
+        g.setFont(ui(13, pr["primary"] || pr["on"]));
+        g.drawText(b.getButtonText(), b.getLocalBounds(), juce::Justification::centred, false);
+        return;
+    }
     const bool filled = pr["tab"] ? bool(pr["on"]) : bool(pr["primary"]);
     const bool hot = b.isEnabled() && (over || down) && !(pr["tab"] && filled);
     g.setColour((filled && !hot ? ON_TEXT : TEXT).withMultipliedAlpha(b.isEnabled() ? 1.0f : 0.35f));
@@ -83,19 +121,21 @@ void LnF::drawButtonText(juce::Graphics& g, juce::TextButton& b, bool over, bool
 void LnF::drawTextEditorOutline(juce::Graphics& g, int w, int h, juce::TextEditor& t)
 {
     g.setColour(t.hasKeyboardFocus(true) ? SAMPLE : EDGE);
-    g.drawRect(0, 0, w, h, 2);
+    if (style().soft_buttons) g.drawRoundedRectangle(juce::Rectangle<float>(0, 0, float(w), float(h)).reduced(0.5f), 3, 1);
+    else g.drawRect(0, 0, w, h, 2);
 }
 
 void LnF::drawPopupMenuBackground(juce::Graphics& g, int w, int h)
 {
     g.fillAll(RAISED);
     g.setColour(EDGE);
-    g.drawRect(0, 0, w, h, 2);
+    g.drawRect(0, 0, w, h, style().soft_buttons ? 1 : 2);
 }
 
 void LnF::drawScrollbar(juce::Graphics& g, juce::ScrollBar&, int x, int y, int w, int h, bool vertical, int start, int size, bool over, bool down)
 {
     const auto r = vertical ? juce::Rectangle<int>(x, start, w, size) : juce::Rectangle<int>(start, y, size, h);
+    if (style().soft_buttons) { g.setColour(over || down ? DIM : FAINT.withAlpha(0.7f)); g.fillRoundedRectangle(r.toFloat().reduced(2), 3); return; }
     g.setColour(TEXT.withAlpha(over || down ? 0.55f : 0.3f));
     g.fillRect(r.reduced(2));
 }
@@ -195,7 +235,7 @@ void Control::menu()
 void Control::draw_label(juce::Graphics& g, juce::Rectangle<int> r, juce::Justification j)
 {
     g.setFont(th::ui(12));
-    g.setColour(p_->bank ? th::BANK_TEXT : th::TEXT);
+    g.setColour(p_->bank ? th::BANK_TEXT : th::LABEL);
     g.drawFittedText(p_->label, r, j, 1, 0.8f);
 }
 
@@ -229,6 +269,31 @@ void Knob::paint(juce::Graphics& g)
 {
     const auto v = p_->get ? p_->get() : std::nullopt;
     const juce::Colour c = p_->bank ? th::BANK : c_;
+    if (th::style().knobs) {
+        const float kx = float(getWidth()) * 0.5f, ky = 40, rad = 19, a0 = -2.36f, a1 = 2.36f;
+        const auto ang = [&](int x) { return a0 + (a1 - a0) * float(x - p_->min) / float(std::max(1, p_->max - p_->min)); };
+        draw_label(g, {0, 0, getWidth(), 17}, juce::Justification::centred);
+        juce::Path track;
+        track.addCentredArc(kx, ky, rad, rad, 0, a0, a1, true);
+        g.setColour(th::LINE);
+        g.strokePath(track, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        if (v) {
+            const float at = ang(std::clamp(*v, p_->min, p_->max)), from = ang(p_->neutral);
+            juce::Path arc;
+            arc.addCentredArc(kx, ky, rad, rad, 0, std::min(from, at), std::max(from, at) + 0.001f, true);
+            g.setColour(c);
+            g.strokePath(arc, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour(isMouseOverOrDragging() ? th::RAISED.brighter(0.15f) : th::RAISED);
+            g.fillEllipse(kx - 13, ky - 13, 26, 26);
+            g.setColour(th::TEXT);
+            g.drawLine({juce::Point<float>(kx, ky).getPointOnCircumference(5, at), juce::Point<float>(kx, ky).getPointOnCircumference(12, at)}, 2);
+        }
+        if (hasKeyboardFocus(false)) { g.setColour(c.withAlpha(0.7f)); g.drawEllipse(kx - 24, ky - 24, 48, 48, 1); }
+        g.setFont(th::ui(12.5f));
+        g.setColour(th::TEXT);
+        g.drawFittedText(p_->value_text(), {0, getHeight() - 20, getWidth(), 18}, juce::Justification::centred, 1, 0.7f);
+        return;
+    }
     draw_label(g, {0, 0, getWidth() - 60, 17}, juce::Justification::centredLeft);
     g.setFont(th::ui(13));
     g.setColour(th::TEXT);
@@ -246,6 +311,12 @@ void Knob::paint(juce::Graphics& g)
 void Knob::mouseDown(const juce::MouseEvent& e)
 {
     if (e.mods.isPopupMenu()) { menu(); return; }
+    if (th::style().knobs) {                            // a knob: up and down
+        drag_start(e);
+        setMouseCursor(juce::MouseCursor::NoCursor);
+        e.source.enableUnboundedMouseMovement(true);
+        return;
+    }
     acc_x_ = p_->value(p_->neutral);
     last_x_ = e.position.x;
     if (!e.mods.isShiftDown() && e.position.y > 20) {   // on the track: there at once
@@ -257,15 +328,17 @@ void Knob::mouseDown(const juce::MouseEvent& e)
 void Knob::mouseDrag(const juce::MouseEvent& e)          // across; with shift a sixth of the speed
 {
     if (e.mods.isPopupMenu()) return;
+    if (th::style().knobs) { drag_move(e); return; }
     const double per_px = double(p_->max - p_->min) / std::max(1.0, double(getWidth() - 2 * TRACK_PAD)) * (e.mods.isShiftDown() ? 1.0 / 6 : 1.0);
     acc_x_ = std::clamp(acc_x_ + double(e.position.x - last_x_) * per_px, double(p_->min), double(p_->max));
     last_x_ = e.position.x;
     p_->put(int(std::lround(acc_x_)));
 }
-void Knob::mouseUp(const juce::MouseEvent&) {}
+void Knob::mouseUp(const juce::MouseEvent&) { setMouseCursor(juce::MouseCursor::NormalCursor); }
 void Knob::mouseDoubleClick(const juce::MouseEvent& e)
 {
     if (e.mods.isAltDown() && p_->resettable) p_->put(p_->neutral);
+    else if (th::style().knobs) type_in({2, getHeight() - 22, getWidth() - 4, 21});
     else type_in({getWidth() - 64, 0, 64, 21});
 }
 void Knob::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
@@ -300,6 +373,19 @@ void Switch::paint(juce::Graphics& g)
     const bool on = p_->value() != 0;
     const juce::Rectangle<float> r(1, 23, 18, 18);
     draw_label(g, {0, 0, getWidth(), 16}, juce::Justification::centredLeft);
+    if (th::style().pills) {
+        const juce::Rectangle<float> t(0, 22, 34, 18);
+        g.setColour(on ? (p_->bank ? th::BANK : c_) : th::RAISED);
+        g.fillRoundedRectangle(t, 9);
+        g.setColour(isMouseOver() || hasKeyboardFocus(false) ? th::DIM : th::LINE);
+        g.drawRoundedRectangle(t.reduced(0.5f), 9, 1);
+        g.setColour(on ? th::BG : th::DIM);
+        g.fillEllipse(on ? t.getRight() - 16 : t.getX() + 2, t.getY() + 2, 14, 14);
+        g.setColour(th::TEXT);
+        g.setFont(th::ui(12.5f));
+        g.drawText(on ? "On" : "Off", 42, 22, 60, 18, juce::Justification::centredLeft);
+        return;
+    }
     g.setColour(on ? th::WARN : th::RAISED);
     g.fillRoundedRectangle(r, 2);
     g.setColour(hasKeyboardFocus(false) ? th::SAMPLE : on ? th::WARN : th::EDGE.withAlpha(isMouseOver() ? 1.0f : 0.6f));
@@ -329,10 +415,11 @@ void Number::paint(juce::Graphics& g)
     if (label_) draw_label(g, {0, 0, getWidth(), 16}, juce::Justification::centredLeft);
     const auto r = box().toFloat().reduced(0.5f);
     if (label_ || isMouseOverOrDragging() || hasKeyboardFocus(false)) {
+        const float round = th::style().soft_buttons ? 4.0f : 0.0f;
         g.setColour(th::RAISED);
-        g.fillRect(r);
+        g.fillRoundedRectangle(r, round);
         g.setColour(hasKeyboardFocus(false) ? th::SAMPLE : th::EDGE);
-        g.drawRect(r, label_ ? 2.0f : 1.0f);
+        g.drawRoundedRectangle(r, round, label_ && !round ? 2.0f : 1.0f);
     }
     g.setColour(!label_ && p_->bank ? th::BANK_TEXT : th::TEXT);
     g.setFont(th::ui(13));
@@ -352,15 +439,17 @@ void Bar::paint(juce::Graphics& g)
     const auto r = getLocalBounds().toFloat().reduced(0, 4);
     const auto x = [&](int v) { return r.getX() + r.getWidth() * float(v - p_->min) / float(p_->max - p_->min); };
     const float a = x(p_->neutral), b = x(p_->value(p_->neutral));
+    const bool soft = th::style().soft_buttons;
     g.setColour(th::RAISED);
-    g.fillRect(r);
-    g.setColour(c_.withAlpha(0.35f));
+    g.fillRoundedRectangle(r, soft ? 3.0f : 0.0f);
+    g.setColour(c_.withAlpha(soft ? 0.75f : 0.35f));
     g.fillRect(std::min(a, b), r.getY(), std::abs(b - a), r.getHeight());
     g.setColour(th::DIM);
     g.fillRect(a - 0.5f, r.getY(), 1.0f, 4.0f);
     g.fillRect(a - 0.5f, r.getBottom() - 4, 1.0f, 4.0f);
     g.setColour(hasKeyboardFocus(false) ? c_ : th::EDGE);
-    g.drawRect(r, 1.0f);
+    if (!soft) g.drawRect(r, 1.0f);
+    else if (hasKeyboardFocus(false)) g.drawRoundedRectangle(r.reduced(0.5f), 3, 1);
     g.setColour(th::TEXT);
     g.setFont(th::ui(12.5f));
     g.drawText(p_->value_text(), r, juce::Justification::centred, false);
@@ -377,9 +466,8 @@ void Graph::back(juce::Graphics& g) const
 {
     const auto r = getLocalBounds().toFloat();
     g.setColour(th::MAP);
-    g.fillRect(r);
-    g.setColour(th::EDGE);
-    g.drawRect(r, 2.0f);
+    if (th::style().filled_panels) g.fillRoundedRectangle(r, 4);
+    else { g.fillRect(r); g.setColour(th::EDGE); g.drawRect(r, 2.0f); }
     g.reduceClipRegion(getLocalBounds().reduced(2));   // (nothing drawn after this can reach the outline)
 }
 void Graph::fill_line(juce::Graphics& g, const juce::Path& line, float base) const
@@ -708,7 +796,7 @@ void ToggleGrid::paint(juce::Graphics& g)
     }
     g.setFont(th::ui(12.5f));
     g.setColour(th::TEXT);
-    for (int r = 0; r < rows_.size(); r++) g.drawText(rows_[r], juce::Rectangle<float>(a.getX() + 6, cell(r, 0).getY(), 140, 26), juce::Justification::centredLeft, true);
+    for (int r = 0; r < rows_.size(); r++) g.drawText(rows_[r], juce::Rectangle<float>(a.getX() + (th::style().filled_panels ? 0 : 6), cell(r, 0).getY(), 140, 26), juce::Justification::centredLeft, true);
 }
 void ToggleGrid::mouseUp(const juce::MouseEvent& e)
 {
@@ -720,7 +808,8 @@ void ToggleGrid::mouseUp(const juce::MouseEvent& e)
 // ==================================================================================================== a module
 int Module::layout(int w)
 {
-    constexpr int PAD = 12, HEAD = 38, GAP = 8;
+    constexpr int PAD = 12, GAP = 8;
+    const int HEAD = th::style().filled_panels ? 32 : 38;
     int y = HEAD;
     const int iw = w - 2 * PAD;
     const auto flow = [&](bool knobs) {
@@ -730,7 +819,7 @@ int Module::layout(int w)
             const int cw = std::min(iw, c->want_w());
             if (x && x + cw > iw) { y += h + GAP; x = 0; h = 0; }
             c->setBounds(PAD + x, y, cw, c->want_h());
-            x += cw + (knobs ? 14 : 12);
+            x += cw + (!knobs ? 12 : th::style().knobs ? 4 : 14);
             h = std::max(h, c->want_h());
         }
         if (h) y += h + GAP;
@@ -746,6 +835,21 @@ void Module::refresh() { for (auto& c : items_) c->refresh(); repaint(); }
 void Module::paint(juce::Graphics& g)
 {
     int x = 12;
+    if (th::style().filled_panels) {
+        g.setColour(th::PANEL);
+        g.fillRoundedRectangle(getLocalBounds().toFloat(), 6);
+        if (power_) {
+            const bool on = power_->value() != 0;
+            g.setColour(on ? c_ : th::FAINT);
+            g.drawEllipse(power_box().toFloat().reduced(1.5f), 1.6f);
+            if (on) g.fillEllipse(power_box().toFloat().reduced(5));
+            x = 34;
+        }
+        g.setColour(power_ && !power_->value() ? th::DIM : c_);
+        g.setFont(th::ui(13, true));
+        g.drawText(title_, x, 6, getWidth() - x - 10, 20, juce::Justification::centredLeft, true);
+        return;
+    }
     if (power_) {
         const bool on = power_->value() != 0;
         const auto b = power_box().toFloat();

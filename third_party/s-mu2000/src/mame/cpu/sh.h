@@ -182,6 +182,12 @@ public:
 		m_pc_hook_filter = filter;
 	}
 	void set_pc_hook_filter(const unsigned char *filter) { m_pc_hook_filter = filter; }
+	// A4000 patch: may the hook want this address?  The JIT leaves such addresses to the interpreter, which calls the hook.
+	// (A filter marks 16-byte lines; without a filter the hook wants every instruction.)
+	bool pc_hooked(u32 pc) const
+	{
+		return m_pc_hook && (!m_pc_hook_filter || (pc < 0x400000u && ((m_pc_hook_filter[pc >> 7] >> ((pc >> 4) & 7)) & 1)));
+	}
 
 	// 移植の突き合わせ用。レジスタの状態を 1 つの値に畳む（安い方）
 	u64 regs_hash() const

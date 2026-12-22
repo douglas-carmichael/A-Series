@@ -165,7 +165,13 @@ memory). The project keeps whether it is open, where it is, its size and Size.
 
 - **Browser** (left): Programs, Samples and Banks with a search. Click a program to open it (the sampler switches to it too),
   double-click or drag a sample or bank to add it.
-- **Colours:** **Dark mode** / **Light mode** at the top switches between the light page and the dark palette. The choice is kept for every instance.
+- **Themes:** Settings → **Editor theme** chooses Bauhaus Light (the default), Bauhaus Dark, Modern or a theme of your own; the choice
+  is kept for every instance, and an open editor follows at once. A theme of your own is a `.a5ktheme` text file in the theme folder
+  (by default `Themes` beside `A-Series.settings`; **Choose...** sets another), named after the theme. **Copy to folder** writes the
+  chosen theme there with every setting spelled out, to edit; **Reload** reads it again. It starts from a built-in theme (`base = Modern`)
+  and sets any colours, the two fonts and these choices: `controls` knobs / sliders, `switches` pills / tickboxes, `tabs` underline /
+  boxed, `tab_rows` one / two, `page_names` short / full, `header` marks / plain, `panels` filled / ruled, `buttons` soft / boxed,
+  `dark` yes / no. A theme cannot move or hide parts of the editor. What could not be read of a file is said at the bottom of Settings.
 - **Keymap:** shift- or cmd/ctrl-click, or drag a rectangle, to select several zones; edits and drags then go to all of them. Drag
   an edge, the zone, or the root marker (the triangle). Click again to reach a zone underneath. Arrow keys move the selection
   (shift: an octave, or 12 velocities), Delete removes it. Cmd/ctrl-scroll or pinch zooms, scroll moves. A right-click has the
@@ -201,7 +207,7 @@ synthesis oscillators, more than one filter and three envelopes a voice.
 
 - `plugin/source/EditorView.cpp` is the window: the pages, the selection and the undo steps. `EditorViews.cpp` has the map, the
   keyboard, the table and the waveform, `EditorWidgets.cpp` the knobs and curves, `EditorTools.h` the arithmetic, `EditorTheme.h`
-  the colours.
+  the themes.
 - Read memory reads the programs in the sampler's list and the one shown, then the other programs in the background: the list does
   not say what was put into a program since it was loaded. That runs ahead only while nothing sounds.
 - The parameter, effect and value tables come from the page's editor. After changing them there, run

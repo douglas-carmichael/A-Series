@@ -62,8 +62,8 @@ private:
 class Knob : public Control {
 public:
     Knob(P p, juce::Colour c) : Control(std::move(p)), c_(c) { setWantsKeyboardFocus(true); setRepaintsOnMouseActivity(true); }
-    int want_w() const override { return 166; }
-    int want_h() const override { return 48; }
+    int want_w() const override { return th::style().knobs ? 78 : 166; }
+    int want_h() const override { return th::style().knobs ? 84 : 48; }
     bool knob() const override { return true; }
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;

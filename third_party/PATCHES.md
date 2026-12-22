@@ -49,3 +49,6 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
 * `src/mame/cpu/sh.cpp`, `sh2.cpp`, `sh_adc.cpp`, `sh_cmt.cpp`, `sh_mtu.cpp`, `sh_sci.cpp`: zero-initializes `m_sh2_state_storage`
   padding, flushes the SH-2 JIT on load, computes CMT counter catch-up in O(1), serializes `sh_sci_device::m_speed` for
   `version >= 18`, and validates CPU/IRQ/ADC/MTU/SCI state and active event-timestamp lag invariants on load.
+
+* `sh.h` / `sh2_jit.cpp`, "A4000 patch": `pc_hooked()`; the SH-2 JIT neither starts a block at an address the PC hook may act on nor
+  runs into one, so the board's hooks (idle loop, console, floppy sleeps) work with the JIT on.

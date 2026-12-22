@@ -102,7 +102,7 @@ void MapView::paint(juce::Graphics& g)
     }
     g.setColour(th::LINE.withAlpha(0.7f));
     for (int v : {32, 64, 96}) g.drawHorizontalLine(int(vy(float(v))), gut, w);
-    if (drop_ && drop_key_ >= 0) { g.setColour(th::MAP_BLUE.withAlpha(0.45f)); g.fillRect(ax.x(float(drop_key_), w), 0.0f, ax.x(float(drop_key_ + 1), w) - ax.x(float(drop_key_), w), h); }
+    if (drop_ && drop_key_ >= 0) { g.setColour(th::MAP_SAMPLE.withAlpha(0.45f)); g.fillRect(ax.x(float(drop_key_), w), 0.0f, ax.x(float(drop_key_ + 1), w) - ax.x(float(drop_key_), w), h); }
 
     // the zones, the selected ones on top, the one shown below last
     std::vector<int> order;
@@ -118,13 +118,17 @@ void MapView::paint(juce::Graphics& g)
         const auto r = zone_rect(i).reduced(0.5f);
         if (r.isEmpty()) continue;
         const bool sel = h_.picked.count(k) != 0;
-        const juce::Colour c = z.bank.empty() ? th::MAP_BLUE : th::BANK;
-        // (on the dark ground the blue is nearly solid, or it would not read as that blue; yellow stays thin under its light names)
-        const float a = !th::dark_now ? (sel ? 0.45f : i == hover_ ? 0.36f : 0.28f) : z.bank.empty() ? (sel ? 1.0f : i == hover_ ? 0.85f : 0.7f) : (sel ? 0.36f : i == hover_ ? 0.29f : 0.22f);
-        g.setColour(c.withAlpha(a));
+        const juce::Colour c = z.bank.empty() ? th::MAP_SAMPLE : th::BANK;
+        const int how = sel ? 0 : i == hover_ ? 1 : 2;
+        g.setColour(c.withAlpha(z.bank.empty() ? th::SAMPLE_ALPHA[how] : th::BANK_ALPHA[how]));
         g.fillRect(r);
-        g.setColour(k == prim ? th::WARN : sel ? th::WARN.withAlpha(0.7f) : th::EDGE);
-        g.drawRect(r, sel ? 2.0f : 1.0f);
+        if (th::style().filled_panels) {               // outlined in its own colour
+            g.setColour(k == prim ? th::TEXT : c.withAlpha(sel ? 1.0f : 0.65f));
+            g.drawRect(r, sel ? 1.6f : 1.0f);
+        } else {
+            g.setColour(k == prim ? th::WARN : sel ? th::WARN.withAlpha(0.7f) : th::EDGE);
+            g.drawRect(r, sel ? 2.0f : 1.0f);
+        }
         if (r.getWidth() > 26 && r.getHeight() > 14) {
             g.setFont(th::ui(11.5f, sel));
             g.setColour(sel ? th::TEXT : th::TEXT.withAlpha(0.75f));
@@ -154,7 +158,7 @@ void MapView::paint(juce::Graphics& g)
     }
     g.restoreState();
     // the velocity scale
-    g.setColour(th::BG);
+    g.setColour(th::PANEL);
     g.fillRect(0.0f, 0.0f, gut, h);
     g.setFont(th::ui(10.5f));
     g.setColour(th::DIM);
@@ -168,7 +172,7 @@ void MapView::paint(juce::Graphics& g)
         g.drawText(h_.model.programs.empty() ? "Click Read memory to load what is in the sampler." : (live_input(h_.model) ? "This program plays the audio input through its effects. Samples can be added too." : "This program is empty. Drag samples here from the list, or drop WAV or AIFF files."),
                    getLocalBounds().withTrimmedLeft(int(gut)), juce::Justification::centred);
     }
-    if (drop_) { g.setColour(th::MAP_BLUE); g.drawRect(getLocalBounds().toFloat(), 2); }
+    if (drop_) { g.setColour(th::MAP_SAMPLE); g.drawRect(getLocalBounds().toFloat(), 2); }
 }
 
 void MapView::mouseMove(const juce::MouseEvent& e)
@@ -339,7 +343,7 @@ int KeysView::key_at(juce::Point<float> p) const
 }
 void KeysView::paint(juce::Graphics& g)
 {
-    g.fillAll(th::EDGE);
+    g.fillAll(th::KEY_GROUND);
     std::optional<EditorModel::Zone> sel;
     {
         std::lock_guard<std::recursive_mutex> l(h_.model.m);
@@ -352,8 +356,8 @@ void KeysView::paint(juce::Graphics& g)
             if (black(k) != (pass == 1)) continue;
             const auto r = key_rect(k);
             const bool on = h_.proc.note_held(k), in = sel && k >= sel->k0 && k <= sel->k1;
-            const juce::Colour base = black(k) ? th::KEY_BLACK : th::KEY_WHITE, tint = sel && !sel->bank.empty() ? th::BANK : th::MAP_BLUE;
-            g.setColour(on ? tint : in ? base.interpolatedWith(tint, th::dark_now ? 0.45f : 0.28f) : base);
+            const juce::Colour base = black(k) ? th::KEY_BLACK : th::KEY_WHITE, tint = sel && !sel->bank.empty() ? th::BANK : th::MAP_SAMPLE;
+            g.setColour(on ? tint : in ? base.interpolatedWith(tint, th::KEY_TINT) : base);
             g.fillRect(r.withTrimmedRight(1));
             if (sel && k == sel->orig) { g.setColour(th::WARN); g.fillEllipse(r.getCentreX() - 3, r.getBottom() - 10, 6, 6); }
         }
@@ -361,21 +365,32 @@ void KeysView::paint(juce::Graphics& g)
         {
             const auto r = key_rect(k);
             if (r.getWidth() > 9 && r.getRight() > KeyAxis::GUT) {
+                // the name in a white box, so the lines between the keys do not run through it.  Box and name are placed by the letters'
+                // own outlines: a font's line height puts them off centre, by a different amount in each font
+                juce::GlyphArrangement glyphs;
+                glyphs.addLineOfText(th::ui(9.5f), ed::note_name(k), 0, 0);
+                juce::Path name;
+                glyphs.createPath(name);
+                const auto ink = name.getBounds();
+                const float bw = std::ceil(ink.getWidth()) + 4, bh = std::ceil(ink.getHeight()) + 4;
+                const float mid = r.getHeight() - (sel && k == sel->orig ? 18.0f : 8.0f);
+                const juce::Rectangle<float> t(std::max(KeyAxis::GUT + 1, std::round(r.getCentreX() - bw / 2)), std::round(mid - bh / 2), bw, bh);
+                g.setColour(th::KEY_WHITE.withAlpha(0.8f));
+                g.fillRect(t);
                 g.setColour(th::KEY_NAME);
-                g.setFont(th::ui(9.5f));
-                const auto t = r.withTrimmedTop(r.getHeight() - (sel && k == sel->orig ? 24.0f : 14.0f)).withHeight(12).expanded(6, 0);
-                g.drawText(ed::note_name(k), t.translated(std::max(0.0f, KeyAxis::GUT - 4 - t.getX()), 0), juce::Justification::centred, false);
+                g.fillPath(name, juce::AffineTransform::translation(t.getCentreX() - ink.getCentreX(), t.getCentreY() - ink.getCentreY()));
             }
         }
     g.restoreState();
-    g.setColour(th::BG);
+    g.setColour(th::WHEEL_GUTTER);
     g.fillRect(0.0f, 0.0f, KeyAxis::GUT, float(getHeight()));
+    const bool round = th::style().filled_panels;
     for (int i = 0; i < 2; i++) {
         const auto r = wheel(i);
-        g.setColour(th::BG);
-        g.fillRoundedRectangle(r, 3);
+        g.setColour(th::WHEEL);                         // the wheel's slot, darker than what is around it
+        g.fillRoundedRectangle(r, round ? 3.0f : 0.0f);
         g.setColour(i == wheel_ ? th::TEXT : th::DIM);
-        g.fillRoundedRectangle(r.getX() + 2, r.getBottom() - 9 - value_[i] * (r.getHeight() - 14), r.getWidth() - 4, 5, 2);
+        g.fillRoundedRectangle(r.getX() + 2, r.getBottom() - 9 - value_[i] * (r.getHeight() - 14), r.getWidth() - 4, 5, round ? 2.0f : 0.0f);
     }
 }
 void KeysView::turn(float y)
@@ -497,7 +512,7 @@ void ZoneTable::resized() { vp_.setBounds(getLocalBounds().withTrimmedTop(HEAD_H
 void ZoneTable::paint(juce::Graphics& g)
 {
     g.fillAll(th::BG);
-    g.setColour(th::BG);
+    g.setColour(th::PANEL);
     g.fillRect(0, 0, getWidth(), HEAD_H);
     g.setFont(th::ui(11.5f));
     g.setColour(th::DIM);
@@ -635,7 +650,7 @@ void WaveView::draw_wave(juce::Graphics& g, juce::Rectangle<float> r, const std:
 void WaveView::paint(juce::Graphics& g)
 {
     g.fillAll(th::MAP);
-    g.setColour(th::BG);
+    g.setColour(th::PANEL);
     g.fillRect(0, 0, getWidth(), BAR);
     g.setFont(th::ui(13, true));
     g.setColour(th::TEXT);
@@ -684,7 +699,7 @@ void WaveView::paint(juce::Graphics& g)
     if (lp) { flag(l0, "LOOP", th::AMP, false, true); flag(l1, "LOOP", th::AMP, false, false); }
     g.restoreState();
     const auto o = over_area();
-    g.setColour(th::BG);
+    g.setColour(th::PANEL);
     g.fillRect(o);
     g.setColour(th::FAINT);
     draw_wave(g, o, *l_, pl_, 0, total());
@@ -692,7 +707,7 @@ void WaveView::paint(juce::Graphics& g)
     g.fillRect(o.getX() + float(lo_ / total()) * o.getWidth(), o.getY(), std::max(3.0f, float(n_ / total()) * o.getWidth()), o.getHeight());
     if (const auto j = join_area(); !j.isEmpty()) {     // the end of the loop and what follows it: its start
         constexpr int H = 120;
-        g.setColour(th::BG);
+        g.setColour(th::PANEL);
         g.fillRect(j);
         g.setColour(th::DIM);
         g.setFont(th::ui(11));

@@ -61,6 +61,10 @@ private:
     struct Row { juce::Label name, path; juce::TextButton choose{"Choose..."}, clear{"Clear"}; };
     void timerCallback() override;
     void choose(int row);
+    void list_themes();                                // the theme box and folder row from the choice
+    void pick_theme(const juce::String& name);
+    void copy_theme();
+    void choose_theme_folder();
     void refresh_row(int row);
     void apply_library();                              // Library folder (global, live, no restart)
     void choose_project_dir();
@@ -74,7 +78,10 @@ private:
     Processor& proc;
     juce::String paths[3];                             // firmware, library, SCSI folder (being edited)
     Row rows[3];
-    Heading h_displays{"Displays"}, h_machine{"Machine"}, h_floppy{"Floppy Manager"}, h_options{"Options"}, h_folders{"Folders and disks"};
+    juce::ComboBox theme_box;
+    juce::TextButton theme_reload{"Reload"}, theme_copy{"Copy to folder"}, theme_dir_choose{"Choose..."}, theme_dir_clear{"Clear"};
+    juce::Label theme_label, theme_dir_label, theme_dir_path;
+    Heading h_displays{"Displays"}, h_theme{"Editor theme"}, h_machine{"Machine"}, h_floppy{"Floppy Manager"}, h_options{"Options"}, h_folders{"Folders and disks"};
     LookRow lcd_look, fb_look;
     juce::Label machine_label{{}, "Select A4004 / A5005"}, simm_label{{}, "Sample memory"},
         state_thresh_label{{}, "Save state to disk"}, project_dir_label{{}, "Project directory"}, project_dir_path,

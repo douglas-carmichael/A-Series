@@ -21,6 +21,7 @@
 #include "EditorViews.h"
 #include "PluginProcessor.h"
 #include "EditorTheme.h"
+#include "PluginEditor.h"
 
 using namespace aseries;
 
@@ -203,6 +204,7 @@ void run_made_up()
     std::unique_ptr<EditorView> view;
     ui([&] {
         proc = std::make_unique<Processor>();
+        if (const char* t = std::getenv("ASERIES_TEST_THEME")) theme_choice::set(th::THEMES[std::atoi(t) % th::NTHEMES].name, {});
         view = std::make_unique<EditorView>(*proc);
         view->setSize(1280, 820);
     });
@@ -229,15 +231,61 @@ void run_made_up()
 
     ui([&] { view->show("Keymap", "Filter"); view->select_zones(0, 3); });
     shot(*view, "three zones");
-    // the two palettes: the editor follows the preference (its timer), and the page keeps its controls
-    for (const bool dark : {true, false}) {
+    // the themes: the editor follows the choice (its timer), and the page keeps its controls
+    const juce::File themes = juce::File::getSpecialLocation(juce::File::tempDirectory).getNonexistentChildFile("a5k-themes", {});
+    themes.createDirectory();
+    themes.getChildFile("Red.a5ktheme").replaceWithText("base = Modern\ncontrols = sliders\nsample = #FF0000\nfilter = #00ff00 ; a comment\n");
+    themes.getChildFile("Broken.a5ktheme").replaceWithText("base = Nothing\ntabs = round\ntext = red\nsize = 3\njunk\n");
+    const juce::String first = theme_choice::name(), folder = theme_choice::folder();
+    for (const juce::String t : {"Bauhaus Dark", "Modern", "Red", "Broken", "Gone", "Bauhaus Light"}) {
         juce::StringArray before, after;
-        ui([&] { before = view->shown_params(); Processor::ui_dark = dark; });
+        ui([&] { before = view->shown_params(); theme_choice::set(t, themes.getFullPathName()); });
         juce::Thread::sleep(200);
         ui([&] { after = view->shown_params(); });
-        check(th::dark_now == dark && after == before, juce::String(dark ? "dark" : "light") + " colours, the page unchanged");
-        shot(*view, dark ? "three zones dark" : "three zones light");
+        check(after == before, t + ": the page unchanged");
+        bool accents = false;                          // (the tabs made with the view take the new theme's colours)
+        ui([&] {
+            for (auto* c : view->getChildren())
+                if (auto* b = dynamic_cast<juce::TextButton*>(c); b && b->getButtonText() == "Keymap")
+                    accents = juce::int64(b->getProperties()["accent"]) == juce::int64(th::SAMPLE.getARGB());
+        });
+        check(accents, t + ": the tabs' colour");
+        if (t == "Red") check(th::active.name == "Red" && !th::active.knobs && th::active.underline_tabs && th::SAMPLE == juce::Colour(0xFFFF0000) && th::MAP_SAMPLE == th::SAMPLE
+                                  && th::FILTER == juce::Colour(0xFF00FF00), "a theme file: its base, its choices, its colours");
+        shot(*view, "three zones " + t);
     }
+    ui([&] {
+        check(th::theme_names(themes) == juce::StringArray{"Bauhaus Light", "Bauhaus Dark", "Modern", "Broken", "Red"}, "the themes: built in, then the folder's");
+        check(th::use_theme("Broken", themes).size() == 5, "what a theme file has wrong is told");
+        th::use_theme("Red", themes);
+        themes.getChildFile("Again.a5ktheme").replaceWithText(th::theme_text());
+        const juce::Colour sample = th::SAMPLE, bar = th::BAR;
+        check(th::use_theme("Again", themes).isEmpty() && th::SAMPLE == sample && th::BAR == bar && !th::active.knobs, "a theme written out reads back the same");
+        SettingsPanel panel(*proc);
+        theme_choice::set("Red", themes.getFullPathName());
+        panel.setSize(SettingsPanel::kWidth, 2000);
+        panel.load();
+        panel.setSize(SettingsPanel::kWidth, panel.content_height());
+        auto* box = [&]() -> juce::ComboBox* {
+            std::function<juce::Component*(juce::Component&)> find = [&](juce::Component& c) -> juce::Component* {
+                if (c.getComponentID() == "theme") return &c;
+                for (auto* k : c.getChildren()) if (auto* r = find(*k)) return r;
+                return nullptr;
+            };
+            return dynamic_cast<juce::ComboBox*>(find(panel));
+        }();
+        check(box && box->getText() == "Red" && box->getNumItems() == 6, "Settings lists the themes and shows the chosen one");
+        if (const char* d = std::getenv("ASERIES_TEST_SHOTS")) {
+            juce::PNGImageFormat png;
+            juce::File f = juce::File(d).getChildFile("settings.png");
+            f.deleteFile();
+            juce::FileOutputStream o(f);
+            png.writeImageToStream(panel.createComponentSnapshot(panel.getLocalBounds()), o);
+        }
+        theme_choice::set(first, folder);
+    });
+    juce::Thread::sleep(200);
+    themes.deleteRecursively();
     bool set = false;
     ui([&] { set = view->set_shown("Cutoff", 33); });
     check(set && value(m, "PIANO C1", "Cutoff") == 33 && value(m, "PIANO C2", "Cutoff") == 33 && value(m, "PIANO C3 soft", "Cutoff") == 33 && value(m, "PIANO C4", "Cutoff") == 70, "a change goes to the selected zones only");
@@ -345,6 +393,7 @@ void run_live(const juce::File& dir, const juce::String& fw)
     juce::uint32 since = 0;
     ui([&] {
         proc = std::make_unique<Processor>();
+        if (const char* t = std::getenv("ASERIES_TEST_THEME")) theme_choice::set(th::THEMES[std::atoi(t) % th::NTHEMES].name, {});
         auto s = proc->settings();
         s.fw_folder = fw;
         s.simm = 32;
