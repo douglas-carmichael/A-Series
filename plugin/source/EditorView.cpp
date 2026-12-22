@@ -1401,6 +1401,8 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             moved = moved || to != level[c];
             level[c] = to;
         }
+        if (const auto c = proc.fx.take_changes(); !c.empty() && proc.fx.program() > 0
+            && model.host_changed(juce::String(proc.fx.program()).paddedLeft('0', 3).toStdString(), c)) refresh();   // (the host's automation)
         if (moved) view.repaint(r_meter);
         if (busy && ++pulse % 12 == 0) view.repaint(r_status);
     }

@@ -253,6 +253,8 @@ struct Board::Impl {
     mem_bus bus;
 
     std::vector<uint8_t> flash, sram, dram, iram;
+    size_t prog_at = 0, prog_scan = 0;    // playing_program: where the record is, how far the search is
+    bool prog_found = false;
     uint8_t scsi_regs[256] = {};          // 0x900000 window: a plain read/write byte file (the firmware's probe reads back what it wrote)
     // 0xD80000: the SWP30B (docs/FINDINGS.md section 13).  Byte offset / 2 = the chip's register index (64 channels x 64 slots).
     swp30_device swp;
@@ -1559,6 +1561,45 @@ void Board::clear_host_inputs()
     p_->midi_out.clear();
 }
 void Board::serial_input(const std::string &bytes, int port) { p_->serial_in[port == 1 ? 1 : 0] += bytes; }
+bool Board::playing_program(uint8_t *out)
+{
+    // 0x14, flags (0x20: the one being played), "001".."128" and 13 spaces.  Copies of its first part further up in the memory lag behind
+    // it, so the lowest one counts, once two passes agree on it.
+    auto &m = *p_;
+    const auto &d = m.dram;
+    if (d.size() < kProgramRecord) return false;
+    const auto is = [&](size_t a) {
+        const uint8_t *r = d.data() + a;
+        if (r[0] != 0x14 || !(r[1] & 0x20)) return false;
+        for (int i = 2; i < 5; i++) if (r[i] < '0' || r[i] > '9') return false;
+        for (int i = 5; i < 18; i++) if (r[i] != ' ') return false;
+        const int n = (r[2] - '0') * 100 + (r[3] - '0') * 10 + r[4] - '0';
+        return n >= 1 && n <= 128;
+    };
+    if (m.prog_found) {
+        if (is(m.prog_at)) { std::memcpy(out, d.data() + m.prog_at, kProgramRecord); return true; }
+        m.prog_found = false;
+        m.prog_at = m.prog_scan = 0;
+    }
+    const size_t last = d.size() - kProgramRecord;
+    size_t a = m.prog_scan;
+    const size_t stop = std::min(last, a + (size_t(1) << 20));
+    while (a < stop) {
+        const void *p = std::memchr(d.data() + a, 0x14, stop - a);
+        if (!p) { a = stop; break; }
+        a = size_t(static_cast<const uint8_t *>(p) - d.data());
+        if (is(a)) {
+            m.prog_found = a == m.prog_at;
+            m.prog_at = a;
+            m.prog_scan = 0;
+            if (m.prog_found) std::memcpy(out, d.data() + a, kProgramRecord);
+            return m.prog_found;
+        }
+        a++;
+    }
+    m.prog_scan = a >= last ? 0 : a;
+    return false;
+}
 bool Board::read_wave(const std::string &name16, std::vector<int16_t> &out) const
 {
     // The record: 0x02, flags, name(16), 0, 0, words(4), ..., at 64 a pointer to the block's descriptor, whose first long is the halfword

@@ -534,6 +534,14 @@ Found with parameter requests to the running firmware (what it answers, what it 
 * Effects: P2 = 21, P3 = effect 0-2 (0-5 on the A5000), P4: 0 on (1 = on, 0 = bypassed: the LCD shows the effect as "---"), 1 input level,
   2 output level, 3 pan (±63), 4 type, 5 parameter (P5 0-15, 2 bytes signed), 6 output (0-5: StereoOut, AsgnOut L&R, 1&2, 3&4, 5&6, DIG&OPT),
   7 width (-126..0).  Connection 0-4: 1/2/3, 1→2/3, 1→2→3, 1/2→3, 1→2←3.  Setting the type loads that type's own settings.
+* **The record of the program being played [V, A5000 V1.50].**  Programs are kept in the master's DRAM as their dumps have them: 0x14,
+  flags, "001".."128" and 13 spaces, the name at 64, 72 bit 0 AD in, the effects at 96 + 40 e (e = 0-2) and 232 + 40 (e - 3) (3-5): on,
+  input level, output level, pan, output, width, type (twice), 16 settings of 2 bytes from 8 on; 374 / 379 the AD levels L / R.  Flag
+  0x20 marks the one being played, also when it was chosen on the panel.  The part up to 376 is there again twice, near 0x1631000 and
+  0x1632100, behind the times: the lowest one counts.  A parameter change shows in the record once the firmware has worked it off,
+  which takes longer than its bytes do at 8 times the MIDI speed; the plug-in sends at most four ahead (FxHost).
+* Under a held note [V]: level, pan, cutoff, resonance, tune and output level of a sample act at once; the envelopes on the next note;
+  a new filter type silences the note.
 * Effect types: 97 (0-96).  The SysEx value is the firmware's internal number; the LCD lists them in another order and shows the position
   ("046/Chorus" is type 28).  The firmware: the position→type table (97 bytes at offset 0x172cfc of the decoded program image), a
   (group, index) byte pair per type (0x172c38), the type names per group (a code switch at 0xaff34), the parameter names (lists in the order of

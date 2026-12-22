@@ -9,6 +9,7 @@
 
 #include <juce_core/juce_core.h>
 
+#include "FxHost.h"
 #include "ZoneTemplate.h"
 
 #include <atomic>
@@ -110,6 +111,8 @@ public:
     void set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size);
     void set_fx_param(const std::string& prog_no, int e, int k, int value);
     void set_fx_type(const std::string& prog_no, int e, int type);
+    // values of a program's effects and audio input that the host's automation has set (FxHost): shown, not sent again; true: any was new
+    bool host_changed(const std::string& prog_no, const std::vector<FxHost::Change>& c);
     // done: what the status line shows when it worked (otherwise it goes blank)
     void link(const std::string& prog_no, const std::string& name, int type, bool on, const std::string& done = "");
     // a sample or bank put back into a program with the settings it had there (its easy edit block): undoes a removal

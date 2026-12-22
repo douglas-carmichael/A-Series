@@ -899,6 +899,7 @@ void Processor::apply_inputs(Engine& e)
     std::vector<Command> cmds;
     { std::lock_guard<std::mutex> l(commands_m_); cmds.swap(commands_); }
     for (auto& c : cmds) c(e);
+    fx.tick(*e.board, e.machine_s, e.a5000, e.ed_mode);
     for (const auto& ev : take_events()) {
         int row, bit;
         if (ev.kind == PanelEvent::Key) { key_pos(ev.a, row, bit); e.board->set_key(row, bit, ev.b != 0); }

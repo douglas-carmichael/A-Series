@@ -179,6 +179,10 @@ public:
     // A wave's words straight out of the sample memory, found by its 16-character name (docs/FINDINGS.md 21).  False when the firmware's
     // record of it is not found or is not the only one that fits: ask the firmware for the wave (a WD dump) then.
     bool read_wave(const std::string &name16, std::vector<int16_t> &out) const;
+    // The record of the program being played (its MIDI dump's 408 bytes: docs/FINDINGS.md 23), as it is now.  False while it is being
+    // looked for: that goes on a megabyte a call, so call it regularly, on the thread that runs the machine.
+    static constexpr size_t kProgramRecord = 408;
+    bool playing_program(uint8_t *out);
     uint8_t  onchip8(uint32_t addr);        // SH7043A on-chip register read (debug; reads can have side effects)
     uint8_t  slave_onchip8(uint32_t addr);
     const std::string &console() const { return console_; }

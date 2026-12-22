@@ -33,6 +33,7 @@
 #include "DacModel.h"
 #include "EepromSync.h"
 #include "EncMidi.h"
+#include "FxHost.h"
 #include "Media.h"
 #include "StateStore.h"
 
@@ -359,6 +360,7 @@ private:
     // pair and the 10 aux channels (in step) through one filter
     std::atomic<bool> dac_model_{true};
 public:
+    FxHost fx{*this};                                  // the playing program's effects as parameters the host can automate
     EncMidi enc_midi;                                  // right-click an encoder: MIDI learn (EncMidi.h); the panel starts it
     void flush_enc_midi();                             // (message thread) a new assignment goes into the settings file
 private:

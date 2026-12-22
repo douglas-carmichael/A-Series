@@ -104,6 +104,20 @@ work from it (checked in the emulator: a sine recorded through RECORD plays back
 **REC VOL** is the gain in front of the converter: unity at 12 o'clock (its default), +6 dB at full, off at zero; the converter clips at
 0 dBFS. The input only goes to the sampler's recording; whether the REC page's MONITOR plays it through the outputs has not been
 checked. `aseries_boot --audio-in F.wav` or `--audio-in-sine HZ[:AMP]` feeds the input in the command-line tool.
+**Effects automated by the host:** the plug-in has 128 parameters for the program being played (`plugin/source/FxHost.cpp`): for each of
+the six effects (an A4000 has three) *On*, *Input level*, *Output level*, *Pan*, *Width* and the effect's own settings 1–16, and the two
+levels of the audio input.
+
+- **Names:** "FX2 Setting 3" is what the effect in place 2 has third ("FX2 Setting 3: Delay Time R"). A host that reads names only once
+  shows the first form. Settings the effect does not have read "-". The type of an effect is not a parameter: a new type replaces all its settings.
+- **They follow the sampler:** another program, another effect, a knob turned on the panel or in the editor. One knob turned reaches the
+  host as a gesture, so it can be recorded. The sampler's memory keeps the values, and with it the project.
+- **Timing:** heard 6 to 12 ms after the start of the host's block. The sampler has whole steps, 128 at most for levels, and takes
+  about 50 changes a second in all (61 values set at once: 1.3 s): many curves at once get coarser, none falls behind.
+- **Smoothness** is the firmware's [V, a sine swept over a second]: levels, pan, dry/wet, feedback and drive move in small steps; filter
+  and EQ frequencies click now and then; delay times, pitch and the speed of chorus and flanger click audibly.
+- **Firmware:** found in the A5000's V1.50 memory by its form. Where it is not found the parameters do nothing (the A4000 has not been tried).
+
 **MIDI learn:** right-click an encoder and it blinks an amber ring. The first MIDI controller (channel + CC number) that sends a relative
 -1 / +1 is assigned to it once it has turned both ways, so turn the hardware encoder back and forth. The three usual relative codings are
 recognised (two's complement 01/7F, offset binary 41/3F, sign + magnitude 01/41) and a fast turn's larger counts are followed. An encoder that
@@ -633,6 +647,8 @@ Example: `--script "DISK,F5,E2:1,W500,M903C64,F6/1000,S:lcd.png"`.
 
 - `ctest --test-dir build`: the SCSI block store, the AIEB1's outputs and WAV, the made disks (zips to floppies and hard disks), the
   folder drive, the FAT images (with Node), and the editor's arithmetic (`editor_tools`).
+- `fx_automation` (`aseries_fx_automation_test`): the host's parameters: their number and ids; with `ASERIES_TEST_FW` set, on the emulated
+  sampler: a change heard, a burst of all of them, a host's echoes, programs and effects changed elsewhere.
 - `editor_view` (`aseries_editor_view_test`, with `-DASERIES_PLUGIN_TESTS=ON`): the editor's window on a made-up memory: a control for
   every parameter, edits of several zones, undo, the mouse on the map and the waveform. With `ASERIES_TEST_FW=FOLDER` (the firmware)
   also on the emulated sampler: files imported, edits read back, a wave read, sliced and played. `ASERIES_TEST_SHOTS=FOLDER` writes

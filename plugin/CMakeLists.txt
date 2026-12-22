@@ -97,6 +97,7 @@ target_sources(ASeries PRIVATE
   source/Media.cpp
   source/MingwCompat.cpp
   source/EditorModel.cpp
+  source/FxHost.cpp
   source/EditorView.cpp
   source/EditorViews.cpp
   source/EditorWidgets.cpp)
@@ -217,13 +218,18 @@ if(ASERIES_PLUGIN_TESTS)
   target_include_directories(aseries_editor_view_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
   target_link_libraries(aseries_editor_view_test PRIVATE ASeries)
 
+  add_executable(aseries_fx_automation_test tests/fx_automation_test.cpp)
+  target_compile_features(aseries_fx_automation_test PRIVATE cxx_std_20)
+  target_include_directories(aseries_fx_automation_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
+  target_link_libraries(aseries_fx_automation_test PRIVATE ASeries)
+
   add_executable(aseries_plugin_state_test tests/plugin_state_test.cpp)
   target_compile_features(aseries_plugin_state_test PRIVATE cxx_std_20)
   target_include_directories(aseries_plugin_state_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
   target_link_libraries(aseries_plugin_state_test PRIVATE ASeries)
 
   if(MINGW)
-    foreach(t aseries_plugin_audio_in_test aseries_panel_input_test aseries_plugin_state_test aseries_plugin_size_test aseries_editor_view_test)
+    foreach(t aseries_plugin_audio_in_test aseries_panel_input_test aseries_plugin_state_test aseries_plugin_size_test aseries_editor_view_test aseries_fx_automation_test)
       target_compile_options(${t} PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
       target_link_options(${t} PRIVATE -static -static-libgcc -static-libstdc++)
       if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -244,6 +250,7 @@ if(ASERIES_PLUGIN_TESTS)
   endif()
   add_test(NAME panel_input COMMAND aseries_panel_input_test)
   add_test(NAME editor_view COMMAND aseries_editor_view_test)
+  add_test(NAME fx_automation COMMAND aseries_fx_automation_test)
   add_test(NAME plugin_size COMMAND aseries_plugin_size_test)
   add_test(NAME plugin_state COMMAND aseries_plugin_state_test)
 endif()

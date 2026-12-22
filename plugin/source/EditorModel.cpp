@@ -1292,6 +1292,24 @@ void EditorModel::set_prog_param(const std::string& prog_no, std::vector<int> P,
              [this, prog_no, P, value, size] { midi(cat({obj_select(prog_no, 20), obj_edit(P, uint32_t(value), size)})); });
 }
 
+bool EditorModel::host_changed(const std::string& prog_no, const std::vector<FxHost::Change>& c)
+{
+    static constexpr int p4[5] = {0, 1, 2, 3, 7};
+    std::lock_guard<std::recursive_mutex> l(m);
+    const auto it = pparams.find(prog_no);
+    if (it == pparams.end()) return false;
+    auto& pp = it->second;
+    bool any = false;
+    for (const auto& x : c) {
+        if (x.e == FxHost::kFx) pp.v[pkey({1, x.item ? 29 : 7, 0, 0, 0, 0})] = x.value;
+        else if (x.item < 5) pp.v[pkey({1, 21, x.e, p4[x.item], 0, 0})] = x.value;
+        else if (size_t(x.e) < pp.fx.size() && size_t(x.item - 5) < pp.fx[size_t(x.e)].size()) pp.fx[size_t(x.e)][size_t(x.item - 5)] = x.value;
+        else continue;
+        any = true;
+    }
+    return any;
+}
+
 void EditorModel::set_fx_param(const std::string& prog_no, int e, int k, int value)
 {
     edit_job("f" + prog_no + "/" + std::to_string(e) + "." + std::to_string(k),
