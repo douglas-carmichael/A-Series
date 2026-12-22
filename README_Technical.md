@@ -104,16 +104,22 @@ work from it (checked in the emulator: a sine recorded through RECORD plays back
 **REC VOL** is the gain in front of the converter: unity at 12 o'clock (its default), +6 dB at full, off at zero; the converter clips at
 0 dBFS. The input only goes to the sampler's recording; whether the REC page's MONITOR plays it through the outputs has not been
 checked. `aseries_boot --audio-in F.wav` or `--audio-in-sine HZ[:AMP]` feeds the input in the command-line tool.
-**Effects automated by the host:** the plug-in has 128 parameters for the program being played (`plugin/source/FxHost.cpp`): for each of
-the six effects (an A4000 has three) *On*, *Input level*, *Output level*, *Pan*, *Width* and the effect's own settings 1–16, and the two
-levels of the audio input.
+**Automation by the host:** the plug-in has 143 parameters for the program being played (`plugin/source/FxHost.cpp`): for each of
+the six effects (an A4000 has three) *On*, *Input level*, *Output level*, *Pan*, *Width* and the effect's own settings 1–16; the two
+levels of the audio input; program level, transpose, portamento type, rate and time, and the program LFO's tempo; and nine macros for all
+samples of the program: level, pan, coarse and fine tune, cutoff, resonance, attack, decay and release.
 
+- **Macros** are added to each sample's own offset in the program (the Zone offsets of the editor), limited to the sampler's range when sent:
+  back at 0 every sample has its own offset again. An offset edited while a macro is up stays as edited. Each program has its own macros;
+  the project keeps them. A program replaced by another one starts with its macros at 0. A program written to a disk has the macros in its offsets.
 - **Names:** "FX2 Setting 3" is what the effect in place 2 has third ("FX2 Setting 3: Delay Time R"). A host that reads names only once
   shows the first form. Settings the effect does not have read "-". The type of an effect is not a parameter: a new type replaces all its settings.
 - **They follow the sampler:** another program, another effect, a knob turned on the panel or in the editor. One knob turned reaches the
   host as a gesture, so it can be recorded. The sampler's memory keeps the values, and with it the project.
-- **Timing:** heard 6 to 12 ms after the start of the host's block. The sampler has whole steps, 128 at most for levels, and takes
-  about 50 changes a second in all (61 values set at once: 1.3 s): many curves at once get coarser, none falls behind.
+- **Timing:** heard 6 to 12 ms after the start of the host's block. The sampler has whole steps, 127 or 128 of them for most, and takes
+  changes one after the other: about 90 a second while notes sound. A macro is one change for each sample, so a curve on a program of many
+  samples gets coarser; none falls behind. A note has to wait for the change before it: 15 ms on average under constant automation, 2 without.
+- **On a held note:** level, pan, tune, cutoff and resonance act at once, attack, decay and release on the next note; transpose silences it.
 - **Smoothness** is the firmware's [V, a sine swept over a second]: levels, pan, dry/wet, feedback and drive move in small steps; filter
   and EQ frequencies click now and then; delay times, pitch and the speed of chorus and flanger click audibly.
 - **Firmware:** found in the A5000's V1.50 memory by its form. Where it is not found the parameters do nothing (the A4000 has not been tried).

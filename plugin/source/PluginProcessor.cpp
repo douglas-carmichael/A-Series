@@ -899,7 +899,7 @@ void Processor::apply_inputs(Engine& e)
     std::vector<Command> cmds;
     { std::lock_guard<std::mutex> l(commands_m_); cmds.swap(commands_); }
     for (auto& c : cmds) c(e);
-    fx.tick(*e.board, e.machine_s, e.a5000, e.ed_mode);
+    fx.tick(*e.board, e.machine_s, e.a5000, e.ed_mode, e.gen);
     for (const auto& ev : take_events()) {
         int row, bit;
         if (ev.kind == PanelEvent::Key) { key_pos(ev.a, row, bit); e.board->set_key(row, bit, ev.b != 0); }
@@ -1926,9 +1926,11 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     juce::File dirty_floppy_file;
     std::vector<uint8_t> dirty_floppy_data;
     const bool wb = settings().writeback;
+    juce::String macros;
     {
         RtFadeGuard fade_guard(*this, true);
         std::lock_guard<std::mutex> l(eng_m_);
+        macros = fx.save();                             // (with the memory they belong to)
         if (eng_ && eng_->board) {
             Engine& e = *eng_;
             capture_eeprom(e, false);
@@ -2004,6 +2006,7 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     t.setProperty("simm", snap_simm, nullptr);
     t.setProperty("state_threshold_mb", local_thresh, nullptr);
     t.setProperty("project_dir", local_proj_dir, nullptr);
+    if (macros.isNotEmpty()) t.setProperty("macros", macros, nullptr);
     {
         std::lock_guard<std::mutex> l(media_m_);
         // the floppy (the zip it was made from, if it was), the hard-disk and CD images
@@ -2124,6 +2127,7 @@ void Processor::setStateInformation(const void* data, int size)
     if (!t.isValid() || !(t.hasType("ASeries") || t.hasType("A5005"))) return;   // (A5005: projects saved before m40)
 
     stop_engine();
+    fx.load(t.getProperty("macros").toString());
     ActiveStateClaims::global().release(this);
     {
         std::lock_guard<std::mutex> l(state_m_);

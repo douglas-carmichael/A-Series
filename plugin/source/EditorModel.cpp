@@ -1296,12 +1296,20 @@ bool EditorModel::host_changed(const std::string& prog_no, const std::vector<FxH
 {
     static constexpr int p4[5] = {0, 1, 2, 3, 7};
     std::lock_guard<std::recursive_mutex> l(m);
-    const auto it = pparams.find(prog_no);
-    if (it == pparams.end()) return false;
-    auto& pp = it->second;
     bool any = false;
+    const auto pr = programs.find(prog_no);
     for (const auto& x : c) {
-        if (x.e == FxHost::kFx) pp.v[pkey({1, x.item ? 29 : 7, 0, 0, 0, 0})] = x.value;
+        if (x.e < FxHost::kZone || pr == programs.end() || size_t(x.e - FxHost::kZone) >= pr->second.entries.size()) continue;
+        auto& ee = pr->second.entries[size_t(x.e - FxHost::kZone)].ee;
+        if (const auto o = size_t(FxHost::zone_off(x.item)); o < ee.size()) { ee[o] = uint8_t(x.value & 255); any = true; }
+    }
+    const auto it = pparams.find(prog_no);
+    if (it == pparams.end()) return any;
+    auto& pp = it->second;
+    for (const auto& x : c) {
+        if (x.e >= FxHost::kZone) continue;
+        if (x.e < 0) pp.v[pkey({1, FxHost::prog_p2(x.item), 0, 0, 0, 0})] = x.value;
+        else if (x.e == FxHost::kFx) pp.v[pkey({1, x.item ? 29 : 7, 0, 0, 0, 0})] = x.value;
         else if (x.item < 5) pp.v[pkey({1, 21, x.e, p4[x.item], 0, 0})] = x.value;
         else if (size_t(x.e) < pp.fx.size() && size_t(x.item - 5) < pp.fx[size_t(x.e)].size()) pp.fx[size_t(x.e)][size_t(x.item - 5)] = x.value;
         else continue;

@@ -181,8 +181,10 @@ public:
     bool read_wave(const std::string &name16, std::vector<int16_t> &out) const;
     // The record of the program being played (its MIDI dump's 408 bytes: docs/FINDINGS.md 23), as it is now.  False while it is being
     // looked for: that goes on a megabyte a call, so call it regularly, on the thread that runs the machine.
-    static constexpr size_t kProgramRecord = 408;
-    bool playing_program(uint8_t *out);
+    static constexpr size_t kProgramRecord = 408, kZoneRecord = 56;
+    // counts what may change the object that parameter changes go to: SysEx in; and a program change in, a key, an encoder
+    unsigned sysex_seen() const, touches_seen() const;
+    bool playing_program(std::vector<uint8_t> &out);      // with its samples: kZoneRecord bytes each after the first part
     uint8_t  onchip8(uint32_t addr);        // SH7043A on-chip register read (debug; reads can have side effects)
     uint8_t  slave_onchip8(uint32_t addr);
     const std::string &console() const { return console_; }

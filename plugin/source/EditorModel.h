@@ -108,6 +108,7 @@ public:
     // sent, a newer value of the same parameter takes its place, so a knob can be dragged live at whatever pace the sampler takes.
     void set_zone_range(const std::string& prog_no, const Zone& z, int kl, int kh, int vl, int vh, int orig);   // a zone moved from z.raw
     void read_program_params(const std::string& prog_no);
+    void read_program_again(const std::string& prog_no) { job([this, prog_no] { read_program(prog_no); }); }
     void set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size);
     void set_fx_param(const std::string& prog_no, int e, int k, int value);
     void set_fx_type(const std::string& prog_no, int e, int type);

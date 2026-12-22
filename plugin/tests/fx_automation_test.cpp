@@ -83,8 +83,9 @@ void run_list()
         Processor p;
         std::set<juce::String> ids, names;
         for (auto* x : p.getParameters()) { ids.insert(dynamic_cast<juce::HostedAudioProcessorParameter*>(x)->getParameterID()); names.insert(x->getName(100)); }
-        check(p.getParameters().size() == 128 && ids.size() == 128 && names.size() == 128, "128 parameters, each with its own id and name");
-        for (const char* id : {"fx1_on", "fx1_in", "fx1_out", "fx1_pan", "fx1_width", "fx1_1", "fx6_16", "input_l", "input_r"}) check(ids.count(id) != 0, juce::String("the id ") + id + " (projects keep it)");
+        check(p.getParameters().size() == 143 && ids.size() == 143 && names.size() == 143, "143 parameters, each with its own id and name");
+        for (const char* id : {"fx1_on", "fx1_in", "fx1_out", "fx1_pan", "fx1_width", "fx1_1", "fx6_16", "input_l", "input_r", "prog_level", "prog_transpose", "porta_type", "porta_rate", "porta_time", "lfo_tempo", "macro_level",
+                               "macro_pan", "macro_coarse", "macro_fine", "macro_cutoff", "macro_reso", "macro_attack", "macro_decay", "macro_release"}) check(ids.count(id) != 0, juce::String("the id ") + id + " (projects keep it)");
         auto* x = param(p, "fx2_3");
         x->setValue(0.3f);
         check(std::fabs(x->getValue() - 0.3f) < 1e-6f, "a value set before the machine runs reads back");
@@ -230,6 +231,203 @@ void run_live(const juce::String& fw)
     ui([&] { proc->removeListener(&host); proc.reset(); });
 }
 
+// The macros: a program of five samples whose own offsets differ, two of them near the end of the range.
+void run_macros(const juce::String& fw)
+{
+    std::printf("the macros for all samples\n");
+    using Vals = std::vector<std::array<int, 9>>;
+    std::unique_ptr<Processor> proc;
+    std::unique_ptr<EditorModel> model;
+    juce::AudioBuffer<float> b;
+    juce::MidiBuffer mb;
+    std::vector<float> rec;
+    const auto start = [&](const juce::MemoryBlock* project) {
+        ui([&] {
+            model.reset();
+            proc = std::make_unique<Processor>();
+            auto s = proc->settings();
+            s.fw_folder = fw;
+            s.simm = 0;
+            proc->set_settings(s, true);
+            if (project) proc->setStateInformation(project->getData(), int(project->getSize()));
+        });
+        check(wait(180000, [&] { return proc->running(); }), project ? "a second plug-in loads the project" : "the machine starts");
+        ui([&] { proc->enableAllBuses(); proc->prepareToPlay(44100, 64); model = std::make_unique<EditorModel>(*proc); });
+        b.setSize(std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels()), 64);
+    };
+    const auto pump = [&](int blocks, const std::function<void(int)>& at = {}) {
+        rec.clear();
+        for (int k = 0; k < blocks; k++) {
+            mb.clear();
+            b.clear();
+            if (at) at(k);
+            proc->processBlock(b, mb);
+            rec.insert(rec.end(), b.getReadPointer(0), b.getReadPointer(0) + 64);
+            if (k % 8 == 7) juce::Thread::sleep(10);
+        }
+    };
+    const auto until = [&](int ms, const std::function<bool()>& cond) {
+        for (const auto end = juce::Time::getMillisecondCounter() + juce::uint32(ms); juce::Time::getMillisecondCounter() < end;) {
+            bool ok = false;
+            ui([&] { ok = cond(); });
+            if (ok) return true;
+            pump(8);
+        }
+        return false;
+    };
+    const auto set = [&](const char* id, int v) { auto* p = param(*proc, id); p->setValue(p->getValueForText(juce::String(v > 0 && !juce::String(id).startsWith("fx") && juce::String(id) != "prog_level" ? "+" : "") + juce::String(v))); };
+    const auto shown = [&](const char* id) { return param(*proc, id)->getText(param(*proc, id)->getValue(), 20); };
+    const auto level = [&](size_t a, size_t n) { double s = 0; for (size_t i = a; i < std::min(a + n, rec.size()); i++) s += double(rec[i]) * rec[i]; return std::sqrt(s / double(n)); };
+    const auto settled = [&] { pump(8); return until(20000, [&] { return !proc->fx.busy(); }); };
+    // what the sampler has, asked over MIDI
+    const auto offsets = [&](const std::string& prog) {
+        ui([&] { std::lock_guard<std::recursive_mutex> l(model->m); model->programs[prog].entries.clear(); model->programs[prog].name = "?"; model->read_program_again(prog); });
+        until(20000, [&] { std::lock_guard<std::recursive_mutex> l(model->m); return model->programs[prog].name != "?"; });
+        Vals v;
+        std::lock_guard<std::recursive_mutex> l(model->m);
+        for (const auto& e : model->programs[prog].entries) { v.emplace_back(); for (int k = 0; k < 9; k++) v.back()[size_t(k)] = int8_t(e.ee[size_t(FxHost::zone_off(k))]); }
+        return v;
+    };
+    const auto same = [&](const Vals& got, const Vals& want, const char* what) {
+        juce::String t;
+        for (size_t z = 0; z < std::max(got.size(), want.size()); z++) for (size_t k = 0; k < 9; k++)
+            if (z >= got.size() || z >= want.size() || got[z][k] != want[z][k]) t << " zone " << int(z) << "/" << int(k) << ": " << (z < got.size() ? got[z][k] : 999) << ", not " << (z < want.size() ? want[z][k] : 999);
+        check(t.isEmpty(), what + t);
+    };
+    const auto plus = [](Vals v, size_t k, int m) { const int max = k == 5 ? 31 : 127; for (auto& z : v) z[k] = std::clamp(z[k] + m, -max, max); return v; };
+    const auto read_all = [&] {
+        ui([&] { model->read_all(); });
+        return until(180000, [&] { std::lock_guard<std::recursive_mutex> l(model->m); if (model->programs.size() < 128) return false; for (const auto& [n, p] : model->programs) if (p.unread) return false; return true; });
+    };
+
+    start(nullptr);
+    check(read_all(), "the memory read");
+    const std::string a = "010";
+    ui([&] { model->select_program(a); proc->play_program(9); });
+    size_t n = 0;
+    for (const char* s : {"saw up", "square", "triangle", "pulse 1", "pulse 2"}) { ui([&] { model->link(a, s, 16, true); }); n++; until(30000, [&] { std::lock_guard<std::recursive_mutex> l(model->m); return model->programs[a].entries.size() == n; }); }
+    check(until(10000, [&] { return proc->fx.program() == 10; }), "a program of five samples is played");
+    const auto own = [&](int z, int k, int v) { for (const auto& e : ed::easy_params()) if (e.p4 == FxHost::zone_p4(k)) model->set_easy(a, z, e, v); };
+    ui([&] { own(1, 4, -10); own(2, 4, 20); own(3, 4, -100); own(4, 4, 110); own(1, 0, -30); own(2, 5, 25); own(3, 8, 12); });
+    pump(1200);
+    const Vals orig = offsets(a);
+    check(orig.size() == 5 && orig[3][4] == -100 && orig[4][4] == 110 && orig[2][5] == 25, "with offsets of their own");
+    const Vals other = offsets("001");
+
+    set("macro_cutoff", 40);
+    check(settled(), "cutoff macro at +40");
+    Vals now = plus(orig, 4, 40);
+    same(offsets(a), now, "is added to each sample's own offset, up to the limit");
+    for (int v = 40; v >= -127; v -= 3) { set("macro_cutoff", v); pump(4); }
+    set("macro_cutoff", -127);
+    settled();
+    same(offsets(a), plus(orig, 4, -127), "all the way down");
+    set("macro_cutoff", 0);
+    settled();
+    same(offsets(a), orig, "back at 0 every sample has its own offset again, also those that were at the limit");
+
+    // an edit while a macro is up
+    set("macro_cutoff", 20);
+    settled();
+    ui([&] { own(1, 4, 50); });
+    pump(700);
+    now = plus(orig, 4, 20);
+    now[1][4] = 50;
+    same(offsets(a), now, "a sample's offset set in the editor meanwhile stays as set");
+    set("macro_cutoff", 0);
+    settled();
+    now = orig;
+    now[1][4] = 30;
+    same(offsets(a), now, "and is its own offset without the macro");
+    ui([&] { own(1, 4, -10); });
+    pump(700);
+
+    // heard on a held note
+    const auto note = [&](bool on) { mb.addEvent(juce::MidiMessage(on ? 0x90 : 0x80, 60, 110), 0); };
+    pump(1200, [&](int k) { if (k == 0) note(true); if (k == 600) set("macro_level", -100); if (k == 1190) note(false); });
+    check(level(400 * 64, 9600) > 0.02 && level(1000 * 64, 9600) < level(400 * 64, 9600) / 5, "level macro on a held note: " + juce::String(level(400 * 64, 9600), 3) + " to " + juce::String(level(1000 * 64, 9600), 3));
+    set("macro_level", 0);
+    settled();
+    pump(1200, [&](int k) { if (k == 0) note(true); if (k == 600) set("prog_level", 20); if (k == 1190) note(false); });
+    check(level(400 * 64, 9600) > 0.02 && level(1000 * 64, 9600) < level(400 * 64, 9600) / 5, "and the program's level: " + juce::String(level(400 * 64, 9600), 3) + " to " + juce::String(level(1000 * 64, 9600), 3));
+    set("prog_level", 127);
+    settled();
+
+    // how late a note is under a lot of automation (all macros and an effect moving), to one without
+    const auto lateness = [&](bool busy) {
+        double sum = 0, worst = 0;
+        for (int i = 0; i < 12; i++) {
+            const int at = 150 + i * 7;
+            pump(520, [&](int k) {
+                if (busy && k % 4 == 0 && k < 400) for (int j = 0; j < 9; j++) { static const char* const id[9] = {"macro_pan", "macro_fine", "macro_coarse", "macro_reso", "macro_decay", "macro_release", "lfo_tempo", "fx1_pan", "fx1_out"}; auto* p = param(*proc, id[j]); p->setValue(0.5f + 0.3f * float(std::sin(k * 0.05 + j))); }
+                if (k == at) note(true);
+                if (k == at + 80) note(false);
+            });
+            size_t t = size_t(at) * 64;
+            while (t < rec.size() && std::fabs(rec[t]) < 0.002f) t++;
+            const double ms = double(t - size_t(at) * 64) / 44.1;
+            sum += ms / 12;
+            worst = std::max(worst, ms);
+        }
+        return std::pair{sum, worst};
+    };
+    const auto quiet = lateness(false);
+    const auto busy = lateness(true);
+    check(busy.first < quiet.first + 20 && busy.second < quiet.first + 30, "notes under 9 moving curves: " + juce::String(busy.first, 1) + " ms on average, " + juce::String(busy.second, 1) + " at most (without: " + juce::String(quiet.first, 1) + ", " + juce::String(quiet.second, 1) + ")");
+    for (const char* id : {"macro_pan", "macro_fine", "macro_coarse", "macro_reso", "macro_decay", "macro_release"}) set(id, 0);
+    settled();
+    same(offsets(a), orig, "after it, with the macros at 0, nothing is left of it");
+
+    // a sweep of a macro and an effect together: both get on
+    const auto t0 = proc->fx.busy();
+    int k_done = 0;
+    pump(1200, [&](int k) { if (k < 400 && k % 4 == 0) { set("macro_cutoff", k / 4); set("fx1_out", k / 4); } if (k > 400 && !k_done && !proc->fx.busy()) k_done = k - 396; });
+    check(!t0 && k_done > 0 && k_done < 200 && shown("fx1_out") == "99", "a macro and an effect moving together, both there " + juce::String(k_done * 64 / 44.1, 0) + " ms after the end");
+    set("macro_cutoff", 0);
+    settled();
+
+    // the panel used in the middle of a curve: no change goes elsewhere
+    const auto push = [&](int kind, int c, int d) { ui([&] { PanelEvent ev{}; ev.kind = decltype(ev.kind)(kind); ev.a = c; ev.b = d; proc->push(ev); }); };
+    pump(1600, [&](int k) {
+        if (k % 4 == 0) set("macro_cutoff", k * 3 % 100 - 50);
+        if (k % 200 == 50) push(PanelEvent::Key, 8 + k / 200 % 3, 1);
+        if (k % 200 == 100) push(PanelEvent::Key, 8 + k / 200 % 3, 0);
+    });
+    push(PanelEvent::Key, 9, 1); pump(100); push(PanelEvent::Key, 9, 0); pump(300);
+    ui([&] { proc->play_program(9); });
+    until(5000, [&] { return proc->fx.program() == 10; });
+    pump(200);
+    set("macro_cutoff", 7);
+    settled();
+    same(offsets(a), plus(orig, 4, 7), "keys pressed on the panel during a curve: the program is right");
+    same(offsets("001"), other, "and another program untouched");
+
+    // other program and back; a sample taken out
+    ui([&] { proc->play_program(0); });
+    check(until(5000, [&] { return proc->fx.program() == 1 && shown("macro_cutoff") == "0"; }), "another program has its own macros");
+    ui([&] { proc->play_program(9); });
+    check(until(5000, [&] { return proc->fx.program() == 10 && shown("macro_cutoff") == "+7"; }), "and back");
+    ui([&] { model->link(a, "square", 16, false); });
+    until(30000, [&] { std::lock_guard<std::recursive_mutex> l(model->m); return model->programs[a].entries.size() == 4; });
+    pump(300);
+    Vals four = orig;
+    four.erase(four.begin() + 1);
+    set("macro_cutoff", 30);
+    settled();
+    same(offsets(a), plus(four, 4, 30), "one sample taken out: the others keep their own offsets");
+
+    // the project
+    juce::MemoryBlock project;
+    ui([&] { proc->getStateInformation(project); });
+    start(&project);
+    check(until(10000, [&] { return proc->fx.program() == 10 && shown("macro_cutoff") == "+30"; }), "with the macro where it was: " + shown("macro_cutoff"));
+    pump(300);
+    set("macro_cutoff", 0);
+    settled();
+    same(offsets(a), four, "and at 0 the samples' own offsets, from before the project was saved");
+    ui([&] { model.reset(); proc.reset(); });
+}
+
 }  // namespace
 
 int main()
@@ -243,7 +441,7 @@ int main()
         std::atomic<bool> done{false};
         std::thread t([&] {
             run_list();
-            if (fw.isNotEmpty()) run_live(fw);
+            if (fw.isNotEmpty()) { run_live(fw); run_macros(fw); }
             done = true;
 #if !JUCE_MAC
             juce::MessageManager::getInstance()->stopDispatchLoop();

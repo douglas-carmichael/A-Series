@@ -254,7 +254,9 @@ struct Board::Impl {
 
     std::vector<uint8_t> flash, sram, dram, iram;
     size_t prog_at = 0, prog_scan = 0;    // playing_program: where the record is, how far the search is
+    size_t prog_low = 0;
     bool prog_found = false;
+    unsigned sysex_n = 0, touch_n = 0;
     uint8_t scsi_regs[256] = {};          // 0x900000 window: a plain read/write byte file (the firmware's probe reads back what it wrote)
     // 0xD80000: the SWP30B (docs/FINDINGS.md section 13).  Byte offset / 2 = the chip's register index (64 channels x 64 slots).
     swp30_device swp;
@@ -1433,10 +1435,11 @@ uint64_t Board::slave_cycles() const { return p_->slave ? p_->slave->cpu->total_
 uint8_t Board::slave_leds() const { return p_->slave ? p_->slave->led : 0; }
 const std::map<uint32_t, Board::Unmapped> *Board::slave_unmapped() const { return p_->slave ? &p_->slave->unmapped : nullptr; }
 
-void Board::set_key(int row, int bit, bool down) { if (row < 0 || row > 2 || bit < 0 || bit > 7) return; if (down) p_->key_rows[row] |= u8(1u << bit); else p_->key_rows[row] &= u8(~(1u << bit)); }
+void Board::set_key(int row, int bit, bool down) { if (row < 0 || row > 2 || bit < 0 || bit > 7) return; p_->touch_n++; if (down) p_->key_rows[row] |= u8(1u << bit); else p_->key_rows[row] &= u8(~(1u << bit)); }
 void Board::encoder(int index, int delta)
 {
     if (index < 0 || index > 4 || !delta) return;
+    p_->touch_n++;
     u8 &r = index < 4 ? p_->enc_lo : p_->enc_hi;
     const int sh = (index & 3) * 2;
     r = u8((r & ~(3u << sh)) | (1u << sh) | ((delta > 0 ? 1u : 0u) << (sh + 1)));   // direction bit meaning (1 = up) is a guess
@@ -1560,8 +1563,14 @@ void Board::clear_host_inputs()
     }
     p_->midi_out.clear();
 }
-void Board::serial_input(const std::string &bytes, int port) { p_->serial_in[port == 1 ? 1 : 0] += bytes; }
-bool Board::playing_program(uint8_t *out)
+void Board::serial_input(const std::string &bytes, int port)
+{
+    for (const char c : bytes) { p_->sysex_n += u8(c) == 0xF0; p_->touch_n += (u8(c) & 0xF0) == 0xC0; }
+    p_->serial_in[port == 1 ? 1 : 0] += bytes;
+}
+unsigned Board::sysex_seen() const { return p_->sysex_n; }
+unsigned Board::touches_seen() const { return p_->touch_n; }
+bool Board::playing_program(std::vector<uint8_t> &out)
 {
     // 0x14, flags (0x20: the one being played), "001".."128" and 13 spaces.  Copies of its first part further up in the memory lag behind
     // it, so the lowest one counts, once two passes agree on it.
@@ -1576,8 +1585,22 @@ bool Board::playing_program(uint8_t *out)
         const int n = (r[2] - '0') * 100 + (r[3] - '0') * 10 + r[4] - '0';
         return n >= 1 && n <= 128;
     };
+    const auto copy = [&] {
+        const uint8_t *r = d.data() + m.prog_at;
+        const size_t n = size_t(r[94]) << 8 | r[95], size = kProgramRecord + kZoneRecord * n;
+        out.assign(r, r + (n <= 1024 && size <= d.size() - m.prog_at ? size : kProgramRecord));
+    };
     if (m.prog_found) {
-        if (is(m.prog_at)) { std::memcpy(out, d.data() + m.prog_at, kProgramRecord); return true; }
+        // (while a program is rebuilt only a copy may fit for a moment: so what lies below is looked through all the time)
+        const size_t end = std::min(m.prog_at, m.prog_low + (size_t(1) << 17));
+        for (size_t a = m.prog_low; a < end; a++) {
+            const void *p = std::memchr(d.data() + a, 0x14, end - a);
+            if (!p) break;
+            a = size_t(static_cast<const uint8_t *>(p) - d.data());
+            if (is(a)) { m.prog_at = a; break; }
+        }
+        m.prog_low = end >= m.prog_at ? 0 : end;
+        if (is(m.prog_at)) { copy(); return true; }
         m.prog_found = false;
         m.prog_at = m.prog_scan = 0;
     }
@@ -1592,7 +1615,7 @@ bool Board::playing_program(uint8_t *out)
             m.prog_found = a == m.prog_at;
             m.prog_at = a;
             m.prog_scan = 0;
-            if (m.prog_found) std::memcpy(out, d.data() + a, kProgramRecord);
+            if (m.prog_found) copy();
             return m.prog_found;
         }
         a++;

@@ -539,7 +539,12 @@ Found with parameter requests to the running firmware (what it answers, what it 
   input level, output level, pan, output, width, type (twice), 16 settings of 2 bytes from 8 on; 374 / 379 the AD levels L / R.  Flag
   0x20 marks the one being played, also when it was chosen on the panel.  The part up to 376 is there again twice, near 0x1631000 and
   0x1632100, behind the times: the lowest one counts.  A parameter change shows in the record once the firmware has worked it off,
-  which takes longer than its bytes do at 8 times the MIDI speed; the plug-in sends at most four ahead (FxHost).
+  which takes longer than its bytes do at 8 times the MIDI speed: 3.2 ms with nothing sounding, 13 ms with a select (58 00) before it, about
+  11 ms under notes.  MIDI is worked off in order, so notes wait behind it: with four changes under way 46 ms, with one 15 ms (FxHost).
+* **Its zones [V].**  408 + 56 z, as in the dump (count at 94): name(16), type at 20, and signed bytes for level 22, pan 24, fine 26, coarse 28,
+  attack 37, decay 38, release 39, cutoff 41, resonance 43.  In the first part: 83 program level, 86 transpose, 88-90 portamento type, rate,
+  time, 91 S/H speed, 92 LFO tempo, 73 LFO wave and cycle.  While a sample is taken out only a copy of the first part fits for a moment.
+  Under a held note level, pan, tune, cutoff and resonance offsets act at once, the envelopes' on the next note; transpose silences it.
 * Under a held note [V]: level, pan, cutoff, resonance, tune and output level of a sample act at once; the envelopes on the next note;
   a new filter type silences the note.
 * Effect types: 97 (0-96).  The SysEx value is the firmware's internal number; the LCD lists them in another order and shows the position
