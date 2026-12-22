@@ -893,6 +893,9 @@ LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_ls
 
 std::vector<int16_t> EditorModel::read_wave(const std::string& wave)
 {
+    // out of the emulated sample memory in one go; the firmware's own dump, 4 bits a MIDI byte, when it is not found there
+    const Bytes name = enc(wave, 16);
+    if (std::vector<int16_t> w; !dump_waves && proc.read_wave(std::string(name.begin(), name.end()), w)) { waves_direct++; return w; }
     midi(cat({{0xF0, 0x43, 0x20, 0x7A}, enc("LM  " + model_ + "WD", 10), enc(wave, 16), {0xF7}}));
     const auto is_wd = [&](const Bytes& m) {
         return m.size() > 38 && m[1] == 0x43 && m[3] == 0x7A && dec(&m[14], 2) == "WD" && trim_name(dec(&m[16], 16)) == trim_name(wave);
@@ -970,9 +973,62 @@ std::string EditorModel::empty_program()
         { std::lock_guard<std::recursive_mutex> l(m); const auto it = programs.find(n); unread = it == programs.end() || it->second.unread; }
         if (unread) read_program(n);
         std::lock_guard<std::recursive_mutex> l(m);
-        if (programs[n].entries.empty()) return n;
+        if (!programs[n].entries.empty()) continue;
+        // (no samples, but the audio input is on: an effects program, not an empty one)
+        const auto on = request_params(n, {{{1, 3, 0, 0, 0, 0}, false}});
+        if (const auto it = on.find(pkey({1, 3, 0, 0, 0, 0})); it != on.end() && it->second) continue;
+        return n;
     }
     throw Fail("no empty program left");
+}
+
+const std::vector<EditorModel::LiveChain>& EditorModel::live_chains()
+{
+    static const std::vector<LiveChain> c = {{"Blank (three empty effects)", "LIVE FX", {"Through", "Through", "Through"}},
+                                             {"Chorus, delay, hall", "FX SPACE", {"Chorus", "2Delay", "Hall"}},
+                                             {"Compressor, amp, room", "FX AMP", {"Comp", "AmpSim", "Room"}},
+                                             {"Overdrive, rotary, room", "FX ROTOR", {"OverDrv", "Rotary", "Room"}},
+                                             {"Lo-fi, phaser, plate", "FX LOFI", {"LoFi", "Phaser1", "Plate"}}};
+    return c;
+}
+
+void EditorModel::make_live_fx(int chain, std::function<void(const std::string&)> done)
+{
+    if (chain < 0 || chain >= int(live_chains().size())) return;
+    status("Making a live effects program" + juce::String::fromUTF8("…"), true);
+    job([this, c = live_chains()[size_t(chain)], done] {
+        Turbo t(proc);
+        bool unread;
+        { std::lock_guard<std::recursive_mutex> l(m); unread = programs.empty(); }
+        if (unread) { const int gen = ++read_gen_; read_all_job(); read_rest(gen); }
+        const std::string no = empty_program();
+        status("Making program " + juce::String(no) + "…", true);
+        name_program(no, c.name);
+        const auto set = [&](std::vector<int> P, int v) { midi(cat({obj_select(no, 20), obj_edit(P, uint32_t(v) & 255, 1)})); sleep_ms(30); };
+        for (int e = 0; e < 3; e++) {
+            int type = 0;
+            for (int k = 0; k < 97; k++) if (!std::strcmp(ed::fx_type(k).name, c.fx[e])) type = k;
+            set({1, 21, e, 4}, type);                  // (loads the type's own settings)
+            sleep_ms(270);
+            set({1, 21, e, 0}, 1);                     // on
+            set({1, 21, e, 6}, 0);                     // to StereoOut
+        }
+        set({1, 23}, 2);                               // 1 > 2 > 3
+        set({1, 4}, 1);                                // source: AD L/R
+        for (const auto& [pan, out, v] : {std::tuple{5, 6, -63}, std::tuple{27, 28, 63}}) {
+            set({1, pan}, v);
+            set({1, out}, 2);                          // output 1: Effect 1
+            set({1, out + 1}, 127);
+            set({1, out + 2}, 0);                      // output 2: off
+        }
+        set({1, 3}, 1);                                // the input on, last
+        read_program_params_job(no);
+        { std::lock_guard<std::recursive_mutex> l(m); prog = no; sel = {}; }
+        status("Program " + juce::String(no) + " plays the audio input through its effects.", false);
+        changed();
+        std::weak_ptr<bool> alive = alive_;
+        juce::MessageManager::callAsync([alive, done, no] { if (auto a = alive.lock(); a && *a && done) done(no); });
+    });
 }
 
 // the name, which a parameter change cannot set: the program's own dump sent back with it

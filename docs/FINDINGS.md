@@ -469,6 +469,11 @@ the editor relies on, as checked against the emulated firmware:
   program's contents come from its PG dump.
 * A wave dump (WD) is one message per block, each with the header and a 2-byte block number; block 0 carries a 73-byte object
   header (type 2 at 0, name at 2, word count at 20) and 1960 data bytes, the others 2032; 16-bit big-endian words.
+* That header is the firmware's own record of the wave in the master's DRAM.  The long at 64 points to the block's descriptor, whose
+  first long is the wave's halfword address in the sample memory (chip address x 2; the memory ends at 0x4000000), the wave in one piece
+  from there [V, A5000 V1.50: the same words as the dump, for four waves of 1 to 20 s].  The plug-in's editor reads waves this way
+  (`Board::read_wave`): 44 ms where the dump of a 20 s wave took 112 s.  Two records of one name that disagree, or none (the A4000 has
+  not been checked): the dump.
 * Parameter change: object select `F0 43 1n 58 00 name(16) type F7` (program 20, bank 17, sample 16), then object edit
   `F0 43 1n 58 01 P1..P6 data F7` (data in nibbles, 1, 2 or 4 bytes).  Sample parameters are P1 = 2, P2 = 3..88 (the manual's
   table); a bank's own value is the same on the bank, its "value enable" bit is P1 = 1, P2 = 4, P3 = parameter.  A program's

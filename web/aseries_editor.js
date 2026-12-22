@@ -102,7 +102,7 @@
   const SAMPLE = [
     P(10, "Key high", 58, "UC", 0, 127, "Mapping", { note: 1 }), P(11, "Key low", 59, "SC", 0, 127, "Mapping", { note: 1 }),
     P(37, "Velocity high", 114, "UC", 0, 127, "Mapping"), P(38, "Velocity low", 115, "UC", 0, 127, "Mapping"),
-    P(6, "Original key", 46, "UC", 0, 127, "Mapping", { note: 1, both: 47 }), P(3, "MIDI receive channel", 42, "UC", 0, 32, "Mapping"),
+    P(6, "Root key", 46, "UC", 0, 127, "Mapping", { note: 1, both: 47 }), P(3, "MIDI receive channel", 42, "UC", 0, 32, "Mapping"),
     P(44, "Key cross-fade", 41, "UC", 0, 1, "Mapping", { bit: 2 }), P(46, "Velocity x-fade low", 213, "UC", 0, 127, "Mapping"),
     P(47, "Velocity x-fade high", 212, "UC", 0, 127, "Mapping"), P(48, "Alternate group", 121, "UC", 0, 16, "Mapping"),
     P(43, "Mono", 41, "UC", 0, 1, "Mapping", { bit: 1 }),

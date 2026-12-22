@@ -79,6 +79,14 @@ char MapView::handle(int i, juce::Point<float> p) const
     return 'm';
 }
 
+static bool live_input(EditorModel& m)               // the program shown has its audio input on
+{
+    std::lock_guard<std::recursive_mutex> l(m.m);
+    const auto it = m.pparams.find(m.prog);
+    if (it == m.pparams.end()) return false;
+    const auto v = it->second.v.find(EditorModel::pkey({1, 3, 0, 0, 0, 0}));
+    return v != it->second.v.end() && v->second != 0;
+}
 void MapView::paint(juce::Graphics& g)
 {
     const float w = float(getWidth()), h = float(getHeight()), gut = KeyAxis::GUT;
@@ -155,7 +163,7 @@ void MapView::paint(juce::Graphics& g)
     if (zs_.empty()) {
         g.setColour(th::DIM);
         g.setFont(th::ui(14));
-        g.drawText(h_.model.programs.empty() ? "Click Read memory to load what is in the sampler." : "This program is empty. Drag samples here from the list, or drop WAV or AIFF files.",
+        g.drawText(h_.model.programs.empty() ? "Click Read memory to load what is in the sampler." : (live_input(h_.model) ? "This program plays the audio input through its effects. Samples can be added too." : "This program is empty. Drag samples here from the list, or drop WAV or AIFF files."),
                    getLocalBounds().withTrimmedLeft(int(gut)), juce::Justification::centred);
     }
     if (drop_) { g.setColour(th::SAMPLE); g.drawRect(getLocalBounds().toFloat(), 2); }
@@ -414,7 +422,7 @@ void KeysView::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDet
 namespace {
 struct Column { const char* title; const char* param; bool easy; int w; };
 // (the levels and tunings are the sample's own; the offsets are this program's)
-const Column COLUMNS[] = {{"Root", "Original key", false, 56}, {"Low", "Key low", false, 56}, {"High", "Key high", false, 56}, {"Vel lo", "Velocity low", false, 56},
+const Column COLUMNS[] = {{"Root", "Root key", false, 56}, {"Low", "Key low", false, 56}, {"High", "Key high", false, 56}, {"Vel lo", "Velocity low", false, 56},
     {"Vel hi", "Velocity high", false, 56}, {"Level", "Level", false, 56}, {"Pan", "Pan", false, 56}, {"Coarse", "Coarse tune", false, 60}, {"Fine", "Fine tune", false, 56},
     {"Level +/-", "Level offset", true, 72}, {"Pan +/-", "Pan offset", true, 64}, {"Channel", "MIDI channel", true, 72}};
 constexpr int NAME_W = 220, ROW_H = 26, HEAD_H = 24;

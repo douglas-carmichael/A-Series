@@ -24,7 +24,7 @@ static const SampleParam kSample[] = {
   {11, "Key low", 59, 1, 1, 0, 127, "Mapping", 1, -1, -1, -1, -1, -1},
   {37, "Velocity high", 114, 1, 0, 0, 127, "Mapping", 0, -1, -1, -1, -1, -1},
   {38, "Velocity low", 115, 1, 0, 0, 127, "Mapping", 0, -1, -1, -1, -1, -1},
-  {6, "Original key", 46, 1, 0, 0, 127, "Mapping", 1, 47, -1, -1, -1, -1},
+  {6, "Root key", 46, 1, 0, 0, 127, "Mapping", 1, 47, -1, -1, -1, -1},
   {3, "MIDI receive channel", 42, 1, 0, 0, 32, "Mapping", 0, -1, -1, -1, -1, -1},
   {44, "Key cross-fade", 41, 1, 0, 0, 1, "Mapping", 0, -1, 2, -1, -1, -1},
   {46, "Velocity x-fade low", 213, 1, 0, 0, 127, "Mapping", 0, -1, -1, -1, -1, -1},

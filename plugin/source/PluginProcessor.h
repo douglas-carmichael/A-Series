@@ -200,6 +200,8 @@ public:
     float take_peak(int ch) { return peak_[size_t(ch)].exchange(0.0f); }
     // fast transfers: while the editor reads the sampler's memory (or brings files in) the machine runs as fast as it can, as for a
     // disk (Settings::fast_load); each turbo(true) is matched by a turbo(false)
+    // (the editor's thread) a wave straight out of the sample memory, by its 16-character name; false: it has to be asked for over MIDI
+    bool read_wave(const std::string& name16, std::vector<int16_t>& out);
     void turbo(bool on) { turbo_req_ += on ? 1 : -1; }
     bool loading() const { return loading_.load(); }    // running ahead now (a disk, or the editor)
     std::atomic<bool> editor_on{false};                 // the editor's window open (saved with the project)

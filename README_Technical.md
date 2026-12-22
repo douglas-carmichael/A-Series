@@ -170,16 +170,21 @@ memory). The project keeps whether it is open, where it is, its size and Size.
   (shift: an octave, or 12 velocities), Delete removes it. Cmd/ctrl-scroll or pinch zooms, scroll moves. A right-click has the
   mapping tools: one key each, fill the gaps, velocity layers, root from the sample's name.
 - **Zones:** the same zones as a table; drag or type the values.
-- **Waveform:** the start, end and loop points to drag, with snap to zero crossings and a view of the loop's join. The wave is read
-  from the sampler when this view is open, and the sound pauses meanwhile.
+- **Waveform:** the start, end and loop points to drag, with snap to zero crossings and a view of the loop's join. The wave is
+  copied straight out of the emulated sample memory, in well under a second at any length. Only when the firmware's record of it is not
+  found there does the editor ask for a MIDI dump (minutes for a long wave).
 - **Pages** (below): the sample's on the left of the rule, the program's on the right. Double-click a knob to type a value, shift-drag
   for fine steps. A dot of the bank's colour marks a value that belongs to the zone's bank. **Copy** and
   **Paste** (cmd/ctrl-C and V) move a page's values to other zones, and **File…** keeps a page as a text file (`ZoneTemplate.h`,
-  "A-Series zone settings 1") or loads one. The key and velocity range, the original key and the Wave page stay with their zone.
+  "A-Series zone settings 1") or loads one. The key and velocity range, the root key and the Wave page stay with their zone.
 - **Banks:** Mapping has *Take this sample out* and *Put a sample in…* for a zone that plays through a bank; a right-click on a sample
   has the same. The editor sends the sampler's link message (`F0 43 1n 58 04`, bank, sample, 1 or 0). A sample is in one bank at most;
   taken out, it stays in memory. Removing a zone from the program takes its whole bank out.
-- **Save as WAV…** (Wave, or a right-click on a sample): 16-bit, with the sampling rate, original key and loop.
+- **Save as WAV…** (Wave, or a right-click on a sample): 16-bit, with the sampling rate, root key and loop.
+- **Root key** is what the sampler's own screens and manual call the original key.
+- **Live FX…** (at the top in A-Series FX; *New program…* on the Audio in page in both plug-ins) makes a program that plays the audio
+  input, in stereo, through effects 1→2→3, and selects it on the sampler. It starts blank or from one of four chains. It takes the first
+  program that has no samples and whose audio input is off, so an effects program is not taken for an empty one.
 - **Dropped files** go to the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
 - **Undo / Redo** (cmd/ctrl-Z, shift-cmd/ctrl-Z): 200 steps. Not for renames, imports, banks and the wave tools.
 - **Wave tools:** auto trim and loop, loop remix, and slice to keys (at the hits, or 4 to 64 equal slices, in a new program).
@@ -490,7 +495,7 @@ The editor appears under the panel (`web/aseries_editor.js`, built in).
 
 - **Read memory** lists the samples and sample banks in memory, and the programs.
 - **The keyboard map:** pick a program to see its samples on it (keys across, velocity up; overlapping zones are layers).
-  - Drag a zone's edges to change its key or velocity range; drag the zone to move it (its original key moves with it).
+  - Drag a zone's edges to change its key or velocity range; drag the zone to move it (its root key moves with it).
   - Click a zone to edit every sample parameter (mapping, pitch, filter, amplitude, LFO, wave, outputs, controls) and the program's
     offsets for it.
   - Drag a sample or bank from the lists onto the map to put it in the program; **Remove from program** (or Delete) takes it out.

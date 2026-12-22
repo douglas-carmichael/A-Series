@@ -176,6 +176,9 @@ public:
     uint32_t read32(uint32_t addr);
     uint8_t  read8(uint32_t addr);
     void     write8(uint32_t addr, uint8_t v);   // the master's bus (the editor bridge, debugging)
+    // A wave's words straight out of the sample memory, found by its 16-character name (docs/FINDINGS.md 21).  False when the firmware's
+    // record of it is not found or is not the only one that fits: ask the firmware for the wave (a WD dump) then.
+    bool read_wave(const std::string &name16, std::vector<int16_t> &out) const;
     uint8_t  onchip8(uint32_t addr);        // SH7043A on-chip register read (debug; reads can have side effects)
     uint8_t  slave_onchip8(uint32_t addr);
     const std::string &console() const { return console_; }

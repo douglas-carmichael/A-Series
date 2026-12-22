@@ -2457,6 +2457,17 @@ void Processor::ed_send(std::vector<uint8_t> bytes)
     queue([b = std::move(bytes)](Engine& e) { e.board->serial_input(std::string(b.begin(), b.end()), 0); });
 }
 
+bool Processor::read_wave(const std::string& name16, std::vector<int16_t>& out)
+{
+    struct Result { std::promise<bool> done; std::vector<int16_t> words; };   // (shared: a machine that has stopped never answers)
+    const auto r = std::make_shared<Result>();
+    auto f = r->done.get_future();
+    queue([r, name16](Engine& e) { r->done.set_value(e.board->read_wave(name16, r->words)); });
+    if (f.wait_for(std::chrono::seconds(3)) != std::future_status::ready || !f.get()) return false;
+    out = std::move(r->words);
+    return true;
+}
+
 void Processor::ed_receive(std::vector<uint8_t>& out)
 {
     std::lock_guard<std::mutex> l(ed_m_);

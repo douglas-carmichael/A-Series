@@ -136,6 +136,8 @@ public:
     // the sample's waves (L, and R when it is stereo) read into `waves` for the wave editor, unless they are there
     using Wave = std::shared_ptr<const std::vector<int16_t>>;
     void load_wave(const std::string& sample);
+    std::atomic<bool> dump_waves{false};               // always ask the firmware for a wave (the tests compare the two ways)
+    std::atomic<int> waves_direct{0};                  // waves read straight from the sample memory
     Wave wave(const std::string& wave_name) { std::lock_guard<std::recursive_mutex> l(m); auto it = waves.find(wave_name); return it == waves.end() ? Wave() : it->second; }
     bool loading_wave(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); return wave_loading_ == sample; }
     bool wave_failed(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); return wave_failed_ == sample; }
@@ -143,6 +145,11 @@ public:
     // the part of the sample that plays, cut into `slices` equal pieces (0: at its hits), each a new sample on its own key from `key`
     // up, in a new program named after the sample
     void slice_to_keys(const Zone& z, int slices, int key);
+    // a new program without samples that plays the audio input, in stereo, through effects 1, 2 and 3 in turn; done gets its number
+    // (message thread)
+    struct LiveChain { const char* title; const char* name; const char* fx[3]; };   // name: the program's (8 characters); fx: effect types
+    static const std::vector<LiveChain>& live_chains();
+    void make_live_fx(int chain, std::function<void(const std::string&)> done);
     void rename_program(const std::string& prog_no, const std::string& to);
 
     // a sample taken out of a bank, or put into one, with the sampler's bank-link message (58 04); an unlinked sample stays in memory
@@ -198,7 +205,7 @@ private:
     void read_program_params_job(const std::string& prog_no);
     void set_param_now(const Zone& z, const SampleParam& p, int v);
     std::vector<std::string> import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key);
-    std::vector<int16_t> read_wave(const std::string& wave);   // the wave dump (WD): the 16-bit words of a wave
+    std::vector<int16_t> read_wave(const std::string& wave);   // the 16-bit words of a wave
     void send_bulk(const std::string& kind, const std::string& name, const Bytes& data);   // a bulk dump to the sampler (Bulk Protect off)
     std::string program_for(const std::string& sample);   // a new program (the first empty one) named after the sample, with only it
     void auto_trim_loop_job(const Zone& z, int mode, int bpm);

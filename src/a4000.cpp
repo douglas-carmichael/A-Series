@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <string_view>
 
 #include "aieb1.hpp"
 #include "eeprom24.hpp"
@@ -1558,6 +1559,34 @@ void Board::clear_host_inputs()
     p_->midi_out.clear();
 }
 void Board::serial_input(const std::string &bytes, int port) { p_->serial_in[port == 1 ? 1 : 0] += bytes; }
+bool Board::read_wave(const std::string &name16, std::vector<int16_t> &out) const
+{
+    // The record: 0x02, flags, name(16), 0, 0, words(4), ..., at 64 a pointer to the block's descriptor, whose first long is the halfword
+    // address of the wave.  A copy of it (the MIDI dump's work area) points to the same block.
+    const auto &d = p_->dram;
+    const auto &w = p_->wave_ram;
+    if (name16.size() != 16 || w.empty() || d.size() < 128) return false;
+    const auto be32 = [&](size_t o) { return u32(d[o]) << 24 | u32(d[o + 1]) << 16 | u32(d[o + 2]) << 8 | d[o + 3]; };
+    const u64 end = 0x4000000, begin = end - w.size() / 2;   // in halfwords
+    u64 at = 0, words = 0;
+    const char *const base = reinterpret_cast<const char *>(d.data());
+    const std::string_view all(base, d.size());
+    for (size_t p = all.find(name16); p != std::string_view::npos; p = all.find(name16, p + 1)) {
+        if (p < 2 || p + 66 > d.size() || d[p - 2] != 2 || d[p + 16] || d[p + 17]) continue;
+        const u64 n = be32(p + 18), ptr = be32(p + 62);
+        if (!n || ptr < kDramBase || ptr + 4 > u64(kDramBase) + d.size()) continue;
+        const u64 a = be32(size_t(ptr - kDramBase));
+        if (a < begin || a + n > end) continue;
+        if (words && (a != at || n != words)) return false;
+        at = a;
+        words = n;
+    }
+    if (!words) return false;
+    out.resize(size_t(words));
+    const uint8_t *s = w.data() + size_t(at - begin) * 2;
+    for (size_t i = 0; i < out.size(); i++) out[i] = int16_t(u16(s[2 * i] | s[2 * i + 1] << 8));
+    return true;
+}
 size_t Board::serial_pending(int port) const { const int k = port == 1 ? 1 : 0; return p_->serial_in[k].size() - p_->serial_pos[k]; }
 void Board::set_midi_in_speed(unsigned factor) { p_->midi_in_speed = factor ? factor : 1; }
 void Board::set_midi_speed(unsigned factor)

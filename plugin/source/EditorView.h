@@ -28,6 +28,7 @@ public:
     void show(const juce::String& upper, const juce::String& page);   // "Keymap", "Zones", "Waveform"; a page's name ("" keeps what is shown)
     void select_zones(int first, int count);
     bool load_page(const juce::File& f);               // a page of settings from a file, onto the selected zones
+    void live_fx(int chain);                           // a new program for the audio input (EditorModel::live_chains)
     void play(int key, bool on, int velocity);
     void undo();
     void redo();

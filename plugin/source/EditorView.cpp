@@ -401,7 +401,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     WaveView wave{*this};
     KeysView keys{*this};
     Split split{*this};
-    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy"}, paste{"Paste"}, files{"File" + ELLIPSIS}, fit{"All keys"}, zoom_zones{"Fit zones"};
+    juce::TextButton read{"Read memory"}, undo_b{"Undo"}, redo_b{"Redo"}, prev{"<"}, next{">"}, copy{"Copy"}, paste{"Paste"}, files{"File" + ELLIPSIS}, live{"Live FX" + ELLIPSIS}, fit{"All keys"}, zoom_zones{"Fit zones"};
     juce::ComboBox prog_box, size_box;
     std::vector<std::unique_ptr<juce::TextButton>> upper_tabs, page_tabs;
     struct PageBody : juce::Component {} body;
@@ -421,7 +421,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         view.setLookAndFeel(&lnf);
         for (juce::Component* c : {(juce::Component*)&browser, (juce::Component*)&map, (juce::Component*)&table, (juce::Component*)&wave, (juce::Component*)&keys, (juce::Component*)&split,
                                    (juce::Component*)&read, (juce::Component*)&undo_b, (juce::Component*)&redo_b, (juce::Component*)&prev, (juce::Component*)&next, (juce::Component*)&copy,
-                                   (juce::Component*)&paste, (juce::Component*)&files, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
+                                   (juce::Component*)&paste, (juce::Component*)&files, (juce::Component*)&live, (juce::Component*)&fit, (juce::Component*)&zoom_zones, (juce::Component*)&prog_box, (juce::Component*)&size_box, (juce::Component*)&vp})
             view.addAndMakeVisible(c);
         vp.setViewedComponent(&body, false);
         vp.setScrollBarsShown(true, false);
@@ -447,6 +447,9 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         paste.onClick = [this] { paste_page(); };
         files.setTooltip("Keep this page in a file, or set the selected zones from one");
         files.onClick = [this] { page_file_menu(); };
+        live.setTooltip("Make a program that plays the track's audio through the sampler's effects");
+        live.onClick = [this] { live_menu(); };
+        live.setVisible(!JucePlugin_IsSynth);          // (A-Series FX; the Audio in page has it in both)
         fit.onClick = [this] { axis.set(0, 128); axis_changed(); };
         zoom_zones.onClick = [this] { fit_zones(); };
         for (const char* t : {"Keymap", "Zones", "Waveform"}) add_tab(upper_tabs, t, th::SAMPLE, [this, t] { set_upper(t); });
@@ -913,7 +916,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
                 bk->add(std::move(bl));
                 bk->add(std::make_unique<TextLine>("Taken out, it stays in memory as a sample of its own.", 18));
             }
-            fill(module("Keys", c), pick, {"Key cross-fade", "Key low", "Key high", "Original key"}, c);
+            fill(module("Keys", c), pick, {"Key cross-fade", "Key low", "Key high", "Root key"}, c);
             fill(module("Velocity", c), pick, {"Velocity low", "Velocity high", "Velocity x-fade low", "Velocity x-fade high"}, c);
             fill(module("Voice", c), pick, {"Mono", "MIDI receive channel", "Alternate group"}, c);
             Module* arr = module("Arrange the selected zones", c);
@@ -974,7 +977,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         auto wb = std::make_unique<ButtonLine>();
         wb->add("Save as WAV" + ELLIPSIS, [this, name = z.sample] { export_wav(name); });
         w->add(std::move(wb));
-        w->add(std::make_unique<TextLine>("16-bit, with its sampling rate, original key and loop.", 18));
+        w->add(std::make_unique<TextLine>("16-bit, with its sampling rate, root key and loop.", 18));
         if (!z.bank.empty()) { module("Tools", c)->add(std::make_unique<TextLine>("This sample plays through the bank " + juce::String(z.bank) + ". Add the sample itself to a program to trim, remix or slice it.", 50)); return; }
         juce::StringArray tempos{"Find the tempo"};
         for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
@@ -1072,6 +1075,13 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
                 m->add(std::make_unique<MatrixLine>(i, pick((n + " device").c_str()), pick((n + " function").c_str()), pick((n + " type").c_str()), pick((n + " range").c_str()), c));
             }
         } else if (grp == "AD input") {
+            {
+                Module* n = module("Live effects", c);
+                n->add(std::make_unique<TextLine>("Makes a new program that plays the audio input through effects 1, 2 and 3.", 34));
+                auto b = std::make_unique<ButtonLine>();
+                b->add("New program" + ELLIPSIS, [this] { live_menu(); });
+                n->add(std::move(b));
+            }
             fill(module("Input", c), pick, {"AD input", "Source"}, c);
             fill(module("Left", c), pick, {"L output 1", "L output 2", "L pan", "L output 1 level", "L output 2 level"}, c);
             fill(module("Right", c), pick, {"R output 1", "R output 2", "R pan", "R output 1 level", "R output 2 level"}, c);
@@ -1200,6 +1210,23 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         if (cued == model.prog || model.prog.empty() || model.programs.empty()) return;
         cued = model.prog;
         proc.play_program(juce::String(cued).getIntValue() - 1);
+    }
+    void live_menu()                                   // a program for the audio input: which effects to begin with
+    {
+        juce::PopupMenu m;
+        m.addSectionHeader("New live effects program");
+        for (size_t i = 0; i < EditorModel::live_chains().size(); i++) m.addItem(int(i) + 1, EditorModel::live_chains()[i].title);
+        m.showMenuAsync(juce::PopupMenu::Options(), [this, alive = juce::Component::SafePointer<EditorView>(&view)](int r) { if (alive && r) live_fx(r - 1); });
+    }
+    void live_fx(int chain)
+    {
+        model.make_live_fx(chain, [this, alive = juce::Component::SafePointer<EditorView>(&view)](const std::string&) {
+            if (!alive) return;
+            picked.clear();
+            cued.clear();
+            cue();                                     // the sampler plays it now
+            set_page("Effects");
+        });
     }
     void play(int key, bool on, int velocity) override { if (on) cue(); proc.play_note(key, on, velocity); }
     void audition(int key) override
@@ -1393,6 +1420,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
             next.setBounds(t.removeFromLeft(28)); t.removeFromLeft(16);
             undo_b.setBounds(t.removeFromLeft(58)); t.removeFromLeft(4);
             redo_b.setBounds(t.removeFromLeft(58));
+            if (live.isVisible()) { t.removeFromLeft(12); live.setBounds(t.removeFromLeft(76)); }
             read.setBounds(t.removeFromRight(120)); t.removeFromRight(8);
             size_box.setBounds(t.removeFromRight(100)); t.removeFromRight(14);
             r_meter = t.removeFromRight(std::min(120, std::max(0, t.getWidth() - 10)));
@@ -1568,6 +1596,7 @@ void EditorView::show(const juce::String& upper, const juce::String& page)
     if (page.isNotEmpty()) m_->set_page(page);
     if (upper.isNotEmpty()) { m_->upper = upper; m_->layout(); m_->refresh(); }
 }
+void EditorView::live_fx(int chain) { m_->live_fx(chain); }
 bool EditorView::load_page(const juce::File& f) { return m_->load_page(f); }
 void EditorView::select_zones(int first, int count)
 {

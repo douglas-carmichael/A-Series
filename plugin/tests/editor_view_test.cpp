@@ -92,7 +92,7 @@ void made_up(EditorModel& m)
         s.block.assign(224, 0);
         s.wave = s.wave_r = "";
         s.wave = names[i];
-        put(s.block, "Key low", r[i][0]); put(s.block, "Key high", r[i][1]); put(s.block, "Velocity low", r[i][2]); put(s.block, "Velocity high", r[i][3]); put(s.block, "Original key", r[i][4]);
+        put(s.block, "Key low", r[i][0]); put(s.block, "Key high", r[i][1]); put(s.block, "Velocity low", r[i][2]); put(s.block, "Velocity high", r[i][3]); put(s.block, "Root key", r[i][4]);
         put(s.block, "Level", 100); put(s.block, "Cutoff", 70); put(s.block, "Filter type", 1); put(s.block, "Resonance / width", 12);
         put(s.block, "AEG attack rate", 110); put(s.block, "AEG decay rate", 40); put(s.block, "AEG release rate", 60); put(s.block, "AEG sustain level", 80);
         put(s.block, "Loop mode", 1); put(s.block, "Start", 200); put(s.block, "End", 60000); put(s.block, "Loop start", 30000); put(s.block, "Loop end", 52000); put(s.block, "Sampling rate", 44100);
@@ -150,7 +150,7 @@ void run_mouse(EditorView& view, EditorModel& m)
         const float key = r.getWidth() / 12;
         drag(map, {r.getX(), r.getCentreY()}, {r.getX() - 3 * key, r.getCentreY()});
     });
-    check(value(m, "PIANO C4", "Key low") == 63 && value(m, "PIANO C4", "Key high") == 77 && value(m, "PIANO C4", "Original key") == 72, "a zone's left edge dragged");
+    check(value(m, "PIANO C4", "Key low") == 63 && value(m, "PIANO C4", "Key high") == 77 && value(m, "PIANO C4", "Root key") == 72, "a zone's left edge dragged");
     ui([&] { view.undo(); });
     check(value(m, "PIANO C4", "Key low") == 66, "undone");
     ui([&] {
@@ -158,7 +158,7 @@ void run_mouse(EditorView& view, EditorModel& m)
         const auto r = map.zone_rect(4);
         drag(map, r.getCentre(), r.getCentre().translated(2 * r.getWidth() / 12, 3));
     });
-    check(value(m, "PIANO C4", "Key low") == 68 && value(m, "PIANO C4", "Key high") == 79 && value(m, "PIANO C4", "Original key") == 74 && value(m, "PIANO C4", "Velocity low") == 0, "a zone moved, its root with it");
+    check(value(m, "PIANO C4", "Key low") == 68 && value(m, "PIANO C4", "Key high") == 79 && value(m, "PIANO C4", "Root key") == 74 && value(m, "PIANO C4", "Velocity low") == 0, "a zone moved, its root with it");
     ui([&] { view.undo(); });
     // the hard layer's lower edge up, then two zones (a click, a shift-click) moved together to the end of the keyboard
     ui([&] {
@@ -297,9 +297,9 @@ void run_made_up()
     ui([&] { view.reset(); proc.reset(); });
 }
 
-juce::File wav(const juce::File& dir, const juce::String& name, double hz, int hits)
+juce::File wav(const juce::File& dir, const juce::String& name, double hz, int hits, int seconds = 1)
 {
-    const int n = 44100;
+    const int n = 44100 * seconds;
     juce::MemoryOutputStream o;
     o << "RIFF"; o.writeInt(36 + n * 2); o << "WAVEfmt "; o.writeInt(16); o.writeShort(1); o.writeShort(1); o.writeInt(44100); o.writeInt(88200); o.writeShort(2); o.writeShort(16); o << "data"; o.writeInt(n * 2);
     for (int i = 0; i < n; i++) {
@@ -351,7 +351,7 @@ void run_live(const juce::File& dir, const juce::String& fw)
     if (up) {
         ui([&] { m.read_all(); });
         check(wait(180000, [&] { return !m.programs.empty(); }) && settle(180000), "memory read");
-        const auto files = std::vector<juce::File>{wav(dir, "TONE C2", 130.8, 0), wav(dir, "TONE C3", 261.6, 0), wav(dir, "TONE C4", 523.3, 0), wav(dir, "BEAT", 180, 4)};
+        const auto files = std::vector<juce::File>{wav(dir, "TONE C2", 130.8, 0), wav(dir, "TONE C3", 261.6, 0), wav(dir, "TONE C4", 523.3, 0, juce::jmax(5, juce::SystemStats::getEnvironmentVariable("ASERIES_TEST_SECONDS", "5").getIntValue())), wav(dir, "BEAT", 180, 4)};
         ui([&] { m.import_files(files, m.prog, 48); });
         std::vector<uint8_t> last;
         int frame = 0;
@@ -403,6 +403,24 @@ void run_live(const juce::File& dir, const juce::String& fw)
             check(beat != names.end() && wait(90000, [&] { return m.samples.count(*beat) && m.wave(m.samples[*beat].wave) != nullptr; }), "the waveform is read");
             settle(60000);
             shot(*view, "live 3 waveform");
+            ui([&] { view->show("Keymap", "Mapping"); });   // (the waveform view would read its own again)
+            for (const auto& n : names) {              // each wave straight from the sample memory and as the firmware dumps it: the same words
+                EditorModel::Wave got[2];
+                double ms[2] = {};
+                const int direct = m.waves_direct;
+                std::string w;
+                ui([&] { std::lock_guard<std::recursive_mutex> l(m.m); w = m.samples[n].wave; });
+                for (int k = 0; k < 2; k++) {
+                    const auto t1 = juce::Time::getMillisecondCounterHiRes();
+                    ui([&] { { std::lock_guard<std::recursive_mutex> l(m.m); m.waves.clear(); } m.dump_waves = k == 1; m.load_wave(n); });
+                    wait(300000, [&] { got[k] = m.wave(w); return got[k] != nullptr; });
+                    ms[k] = juce::Time::getMillisecondCounterHiRes() - t1;
+                    settle(60000);
+                }
+                m.dump_waves = false;
+                check(m.waves_direct == direct + 1, juce::String(n) + ": found in the sample memory (" + juce::String(m.waves_direct - direct) + ")");
+                check(got[0] && got[1] && *got[0] == *got[1], juce::String(n) + ": read directly, the same as the firmware's dump (" + juce::String(got[0] ? int(got[0]->size()) : 0) + " words, " + juce::String(ms[0], 0) + " ms instead of " + juce::String(ms[1], 0) + ")");
+            }
             {
                 const juce::File out = dir.getChildFile("exported.wav");
                 ui([&] { m.export_sample(*beat, out); });
@@ -439,6 +457,48 @@ void run_live(const juce::File& dir, const juce::String& fw)
                 for (int i = 0; i < 80; i++) { b.clear(); mb.clear(); proc->processBlock(b, mb); peak = std::max(peak, proc->take_peak(0)); }
             });
             check(lit && peak > 0.001f, "a slice played is heard (peak " + juce::String(peak, 3) + ")");
+            // the audio input through a live effects program: the test goes on being the host, with a sine on the left input only
+            double ph = 0;
+            float in = 0, out[2] = {};
+            const auto pump = [&](int ms, const std::function<bool()>& until) {
+                juce::AudioBuffer<float> b(std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels()), 512);
+                juce::MidiBuffer mb;
+                out[0] = out[1] = 0;
+                for (const auto t1 = juce::Time::getMillisecondCounter() + juce::uint32(ms); juce::Time::getMillisecondCounter() < t1;) {
+                    b.clear();
+                    mb.clear();
+                    for (int i = 0; i < 512; i++, ph += 6.283185307 * 440 / 44100) b.setSample(0, i, in * float(std::sin(ph)));
+                    proc->processBlock(b, mb);
+                    for (int c = 0; c < 2; c++) out[c] = std::max(out[c], b.getMagnitude(c, 0, 512));
+                    if (until && until()) return true;
+                    juce::Thread::sleep(10);
+                }
+                return !until;
+            };
+            std::string first;
+            for (int chain = 0; chain < int(EditorModel::live_chains().size()); chain++) {
+                const auto& c = EditorModel::live_chains()[size_t(chain)];
+                const std::string was = m.prog;
+                in = 0;
+                ui([&] { view->live_fx(chain); });
+                check(pump(120000, [&] { std::lock_guard<std::recursive_mutex> l(m.m); return m.prog != was && m.pparams.count(m.prog) != 0; }), juce::String("live effects: ") + c.title + ", program " + juce::String(m.prog));
+                pump(4000, nullptr);
+                pump(1000, nullptr);
+                const float quiet = std::max(out[0], out[1]);
+                in = 0.5f;
+                pump(1500, nullptr);
+                pump(1000, nullptr);
+                bool types = true;
+                {
+                    std::lock_guard<std::recursive_mutex> l(m.m);
+                    for (int e = 0; e < 3; e++) types = types && !std::strcmp(ed::fx_type(m.pparams[m.prog].v[EditorModel::pkey({1, 21, e, 4, 0, 0})]).name, c.fx[e]);
+                    types = types && m.programs[m.prog].name == c.name;
+                }
+                check(types, "its name and effects are in the sampler");
+                check(out[0] > 0.01f && out[0] > 4 * quiet, "the input is heard (left " + juce::String(out[0], 3) + ", right " + juce::String(out[1], 3) + ", without input " + juce::String(quiet, 4) + ")");
+                if (chain == 0) { first = m.prog; check(out[1] < out[0] / 4, "left stays left"); shot(*view, "live 5 effects program"); }
+                else check(m.prog != first, "an effects program is not taken for an empty one");
+            }
         }
     }
     ui([&] { view.reset(); proc.reset(); });
