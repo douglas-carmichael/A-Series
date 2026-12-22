@@ -1,5 +1,6 @@
 #include "EditorModel.h"
 
+#include "EditorTools.h"
 #include "NameFont.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -340,14 +341,18 @@ void EditorModel::status(const juce::String& t, bool busy)
 
 void EditorModel::changed()
 {
+    if (change_posted_.exchange(true)) return;         // (one is on its way: it shows this change too)
     std::weak_ptr<bool> alive = alive_;
-    juce::MessageManager::callAsync([this, alive] { if (auto a = alive.lock(); a && *a && on_change) on_change(); });
+    juce::MessageManager::callAsync([this, alive] {
+        if (auto a = alive.lock(); a && *a) { change_posted_ = false; if (on_change) on_change(); }
+    });
 }
 
 // transfers, one after the other; MIDI port A goes fast while any is under way and back to 31,250 baud 2 s after the last
 void EditorModel::job(std::function<void()> fn, std::function<void(const std::string&)> on_error)
 {
     std::lock_guard<std::mutex> l(q_m_);
+    epoch_++;
     q_.push_back([this, fn = std::move(fn), on_error = std::move(on_error)] {
         try {
             if (!proc.running()) throw Fail("The sampler is not running.");
@@ -357,6 +362,37 @@ void EditorModel::job(std::function<void()> fn, std::function<void(const std::st
             else status(e.what(), false);
             changed();
         }
+    });
+    q_cv_.notify_all();
+}
+
+// A parameter change: shown at once (local), sent when its turn comes.  A newer value of the same parameter replaces one still waiting,
+// unless another kind of job (a read, an effect's type) was queued after it: then it goes behind that job.
+void EditorModel::edit_job(const std::string& key_in, std::function<void()> local, std::function<void()> send)
+{
+    { std::lock_guard<std::recursive_mutex> l(m); local(); }
+    std::lock_guard<std::mutex> l(q_m_);
+    const std::string key = key_in + "#" + std::to_string(epoch_);
+    const bool waiting = edits_.count(key) != 0;
+    edits_[key] = {std::move(local), std::move(send)};
+    if (waiting) return;
+    q_.push_back([this, key] {
+        Edit e;
+        {
+            std::lock_guard<std::mutex> ll(q_m_);
+            auto it = edits_.find(key);
+            if (it == edits_.end()) return;
+            e = std::move(it->second);
+            edits_.erase(it);
+        }
+        if (!proc.running()) { status("The sampler is not running: the change was not sent.", false); return; }
+        e.send();
+        sleep_ms(30);
+        // a read that was under way when the value changed may have put the old one back
+        bool newer;
+        { std::lock_guard<std::mutex> ll(q_m_); newer = edits_.count(key) != 0; }
+        if (!newer) { std::lock_guard<std::recursive_mutex> ll(m); e.local(); }
+        changed();
     });
     q_cv_.notify_all();
 }
@@ -478,7 +514,9 @@ void EditorModel::read_all()
     job([this] {
         Turbo t(proc);
         const auto t0 = std::chrono::steady_clock::now();
+        const int gen = ++read_gen_;
         read_all_job();
+        read_rest(gen);
         if (std::getenv("ASERIES_LOG"))
             std::fprintf(stderr, "A-Series: the sampler's memory read in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     });
@@ -486,26 +524,30 @@ void EditorModel::read_all()
 
 void EditorModel::read_all_job()
 {
-    forget_history();
-    { std::lock_guard<std::recursive_mutex> l(m); waves_.clear(); }
-    status("Reading the sampler's memory…", true);
+    status(juce::String::fromUTF8("Reading the sampler's memory…"), true);
     identify();
     const Bytes d = request_bulk("OL", "Object List");
     std::vector<Object> objs;
     for (size_t k = 0; k + 17 <= d.size(); k += 17) objs.push_back({d[k], trim_name(dec(&d[k + 1], 16))});
-    std::vector<std::string> used;                     // programs that have something under them in the list, in their order
-    for (size_t i = 0; i < objs.size(); i++)
-        if (objs[i].type == 20 && i + 1 < objs.size() && objs[i + 1].type != 20) used.push_back(objs[i].name);
     {
         std::lock_guard<std::recursive_mutex> l(m);
         objects = objs;
-        samples.clear(); banks.clear(); programs.clear(); pparams.clear(); bank_of.clear();
+        samples.clear(); banks.clear(); programs.clear(); pparams.clear(); bank_of.clear(); waves.clear(); wave_failed_.clear();
     }
+    std::vector<std::string> used;                     // programs that have something under them in the list, in their order
+    for (size_t i = 0; i < objs.size(); i++)
+        if (objs[i].type == 20 && i + 1 < objs.size() && objs[i + 1].type != 20) used.push_back(objs[i].name);
+    // The list shows what a program was loaded with, not what was put into it since: every program's own dump tells.  The ones in the
+    // list and the one shown now, the others in the background (128 dumps take 10 s even running ahead, which stops the sound).
+    std::string now;
+    { std::lock_guard<std::recursive_mutex> l(m); now = prog.empty() ? "001" : prog; }
+    if (std::find(used.begin(), used.end(), now) == used.end()) used.push_back(now);
     for (const auto& n : used) read_program(n);
     {
         std::lock_guard<std::recursive_mutex> l(m);
-        for (int i = 1; i <= 128; i++) if (!programs.count(prog_name(i))) { Program p; p.empty = true; programs[prog_name(i)] = p; }
-        if (prog.empty()) prog = used.empty() ? "001" : used[0];
+        for (int i = 1; i <= 128; i++) if (!programs.count(prog_name(i))) { Program p; p.empty = p.unread = true; programs[prog_name(i)] = p; }
+        if (prog.empty()) for (const auto& [n, p] : programs) if (!p.entries.empty()) { prog = n; break; }
+        if (prog.empty()) prog = "001";
     }
     load_program_objects(prog);
     // which samples are members of a bank (the sampler links a bank, not a member on its own): every bank's member list
@@ -516,6 +558,26 @@ void EditorModel::read_all_job()
     }
     status("", false);
     changed();
+}
+
+void EditorModel::read_rest(int gen)
+{
+    job([this, gen] {
+        if (gen != read_gen_) return;                  // (the memory is being read again)
+        std::string n;
+        int left = 0;
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            for (const auto& [k, p] : programs) if (p.unread) { if (n.empty()) n = k; left++; }
+        }
+        if (n.empty() || !proc.running()) return;
+        std::unique_ptr<Turbo> t;                      // (a dump takes the firmware about a second: run ahead while nothing sounds)
+        if (proc.quiet()) t = std::make_unique<Turbo>(proc);
+        try { read_program(n); }
+        catch (const Fail&) { if (quit_) return; std::lock_guard<std::recursive_mutex> l(m); programs[n].unread = false; }
+        if (left % 8 == 1) changed();
+        read_rest(gen);
+    });
 }
 
 void EditorModel::read_program(const std::string& n)
@@ -831,6 +893,9 @@ LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_ls
 
 std::vector<int16_t> EditorModel::read_wave(const std::string& wave)
 {
+    // out of the emulated sample memory in one go; the firmware's own dump, 4 bits a MIDI byte, when it is not found there
+    const Bytes name = enc(wave, 16);
+    if (std::vector<int16_t> w; !dump_waves && proc.read_wave(std::string(name.begin(), name.end()), w)) { waves_direct++; return w; }
     midi(cat({{0xF0, 0x43, 0x20, 0x7A}, enc("LM  " + model_ + "WD", 10), enc(wave, 16), {0xF7}}));
     const auto is_wd = [&](const Bytes& m) {
         return m.size() > 38 && m[1] == 0x43 && m[3] == 0x7A && dec(&m[14], 2) == "WD" && trim_name(dec(&m[16], 16)) == trim_name(wave);
@@ -900,27 +965,90 @@ void EditorModel::send_bulk(const std::string& kind, const std::string& name, co
     sleep_ms(200);
 }
 
-std::string EditorModel::program_for(const std::string& sample)
+std::string EditorModel::empty_program()
 {
-    std::string no;
-    {
+    for (int i = 1; i <= 128; i++) {
+        const std::string n = prog_name(i);
+        bool unread;
+        { std::lock_guard<std::recursive_mutex> l(m); const auto it = programs.find(n); unread = it == programs.end() || it->second.unread; }
+        if (unread) read_program(n);
         std::lock_guard<std::recursive_mutex> l(m);
-        for (int i = 1; i <= 128 && no.empty(); i++) {
-            auto it = programs.find(prog_name(i));
-            if (it == programs.end() || it->second.empty || it->second.entries.empty()) no = prog_name(i);
-        }
+        if (!programs[n].entries.empty()) continue;
+        // (no samples, but the audio input is on: an effects program, not an empty one)
+        const auto on = request_params(n, {{{1, 3, 0, 0, 0, 0}, false}});
+        if (const auto it = on.find(pkey({1, 3, 0, 0, 0, 0})); it != on.end() && it->second) continue;
+        return n;
     }
-    if (no.empty()) throw Fail("no empty program left for the loop");
-    status("Making program " + juce::String(no) + " for " + juce::String(sample) + "…", true);
-    midi(obj_link(no, 20, sample, 16, true));
-    sleep_ms(200);
-    // the name, which a parameter change cannot set: the program's own dump sent back with it
+    throw Fail("no empty program left");
+}
+
+const std::vector<EditorModel::LiveChain>& EditorModel::live_chains()
+{
+    static const std::vector<LiveChain> c = {{"Blank (three empty effects)", "LIVE FX", {"Through", "Through", "Through"}},
+                                             {"Chorus, delay, hall", "FX SPACE", {"Chorus", "2Delay", "Hall"}},
+                                             {"Compressor, amp, room", "FX AMP", {"Comp", "AmpSim", "Room"}},
+                                             {"Overdrive, rotary, room", "FX ROTOR", {"OverDrv", "Rotary", "Room"}},
+                                             {"Lo-fi, phaser, plate", "FX LOFI", {"LoFi", "Phaser1", "Plate"}}};
+    return c;
+}
+
+void EditorModel::make_live_fx(int chain, std::function<void(const std::string&)> done)
+{
+    if (chain < 0 || chain >= int(live_chains().size())) return;
+    status("Making a live effects program" + juce::String::fromUTF8("…"), true);
+    job([this, c = live_chains()[size_t(chain)], done] {
+        Turbo t(proc);
+        bool unread;
+        { std::lock_guard<std::recursive_mutex> l(m); unread = programs.empty(); }
+        if (unread) { const int gen = ++read_gen_; read_all_job(); read_rest(gen); }
+        const std::string no = empty_program();
+        status("Making program " + juce::String(no) + "…", true);
+        name_program(no, c.name);
+        const auto set = [&](std::vector<int> P, int v) { midi(cat({obj_select(no, 20), obj_edit(P, uint32_t(v) & 255, 1)})); sleep_ms(30); };
+        for (int e = 0; e < 3; e++) {
+            int type = 0;
+            for (int k = 0; k < 97; k++) if (!std::strcmp(ed::fx_type(k).name, c.fx[e])) type = k;
+            set({1, 21, e, 4}, type);                  // (loads the type's own settings)
+            sleep_ms(270);
+            set({1, 21, e, 0}, 1);                     // on
+            set({1, 21, e, 6}, 0);                     // to StereoOut
+        }
+        set({1, 23}, 2);                               // 1 > 2 > 3
+        set({1, 4}, 1);                                // source: AD L/R
+        for (const auto& [pan, out, v] : {std::tuple{5, 6, -63}, std::tuple{27, 28, 63}}) {
+            set({1, pan}, v);
+            set({1, out}, 2);                          // output 1: Effect 1
+            set({1, out + 1}, 127);
+            set({1, out + 2}, 0);                      // output 2: off
+        }
+        set({1, 3}, 1);                                // the input on, last
+        read_program_params_job(no);
+        { std::lock_guard<std::recursive_mutex> l(m); prog = no; sel = {}; }
+        status("Program " + juce::String(no) + " plays the audio input through its effects.", false);
+        changed();
+        std::weak_ptr<bool> alive = alive_;
+        juce::MessageManager::callAsync([alive, done, no] { if (auto a = alive.lock(); a && *a && done) done(no); });
+    });
+}
+
+// the name, which a parameter change cannot set: the program's own dump sent back with it
+void EditorModel::name_program(const std::string& no, const std::string& name)
+{
     Bytes d = request_bulk("PG", no);
     if (d.size() < 408) throw Fail("program " + no + ": a short dump");
-    const Bytes nm = enc(sample, 8);
+    const Bytes nm = enc(name, 8);
     std::copy(nm.begin(), nm.end(), d.begin() + 64);
     send_bulk("PG", no, d);
     read_program(no);
+}
+
+std::string EditorModel::program_for(const std::string& sample)
+{
+    const std::string no = empty_program();
+    status("Making program " + juce::String(no) + " for " + juce::String(sample) + "…", true);
+    midi(obj_link(no, 20, sample, 16, true));
+    sleep_ms(200);
+    name_program(no, sample);
     {
         std::lock_guard<std::recursive_mutex> l(m);
         prog = no;
@@ -934,7 +1062,6 @@ void EditorModel::auto_trim_loop(const Zone& z, int mode, int bpm) { job([this, 
 
 void EditorModel::auto_trim_loop_job(const Zone& z, int mode, int bpm)
 {
-    forget_history();
     if (!z.bank.empty()) throw Fail("A sample of a bank: edit the sample itself.");
     const Sample s = read_sample(z.sample, true);
     const auto param = [](int p2) -> const SampleParam& {
@@ -982,17 +1109,22 @@ void EditorModel::select_program(const std::string& n)
 }
 
 // a sample parameter of a zone: the bank's value when the bank overrides it, else the sample's
-void EditorModel::set_param_now(const Zone& z, const SampleParam& p, int v)
+bool EditorModel::param_local(const Zone& z, const SampleParam& p, int v, std::string& target, int& ttype)
 {
-    std::string target;
-    int ttype;
-    {
-        std::lock_guard<std::recursive_mutex> l(m);
-        Bank* b = nullptr;
-        if (!z.bank.empty()) { auto it = banks.find(z.bank); if (it != banks.end() && bank_enabled(&it->second, p.p2)) b = &it->second; }
-        if (b) { write_param(p, b->block, v); target = z.bank; ttype = 17; }
-        else { auto it = samples.find(z.sample); if (it == samples.end()) return; write_param(p, it->second.block, v); target = z.sample; ttype = 16; }
-    }
+    std::lock_guard<std::recursive_mutex> l(m);
+    Bank* b = nullptr;
+    if (!z.bank.empty()) { auto it = banks.find(z.bank); if (it != banks.end() && bank_enabled(&it->second, p.p2)) b = &it->second; }
+    if (b) { write_param(p, b->block, v); target = z.bank; ttype = 17; return true; }
+    auto it = samples.find(z.sample);
+    if (it == samples.end()) return false;
+    write_param(p, it->second.block, v);
+    target = z.sample;
+    ttype = 16;
+    return true;
+}
+
+void EditorModel::param_send(const std::string& target, int ttype, const SampleParam& p, int v)
+{
     const int size = p.bit >= 0 || p.bits >= 0 ? 1 : p.size;
     const uint32_t mask = size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1;
     std::vector<int> addr = {2, p.p2};
@@ -1001,109 +1133,74 @@ void EditorModel::set_param_now(const Zone& z, const SampleParam& p, int v)
     Bytes bytes = cat({obj_select(target, ttype), obj_edit(addr, uint32_t(v) & mask, size)});
     if (p.both >= 0) { const Bytes r = obj_edit({2, p.p2, 1}, uint32_t(v) & mask, size); bytes.insert(bytes.end(), r.begin(), r.end()); }   // the R side
     midi(bytes);
+}
+
+void EditorModel::set_param_now(const Zone& z, const SampleParam& p, int v)
+{
+    std::string target;
+    int ttype = 16;
+    if (!param_local(z, p, v, target, ttype)) return;
+    param_send(target, ttype, p, v);
     sleep_ms(30);
-}
-
-bool EditorModel::current_param(const Zone& z, const SampleParam& p, int& out)
-{
-    std::lock_guard<std::recursive_mutex> l(m);
-    if (!z.bank.empty()) {
-        auto it = banks.find(z.bank);
-        if (it != banks.end() && bank_enabled(&it->second, p.p2)) { out = read_param(p, it->second.block); return true; }
-    }
-    auto it = samples.find(z.sample);
-    if (it == samples.end()) return false;
-    out = read_param(p, it->second.block);
-    return true;
-}
-
-void EditorModel::record(const std::string& label, const std::string& key, std::function<void()> undo, std::function<void()> redo)
-{
-    EditHistory::Entry e;
-    e.label = label;
-    e.key = key;
-    e.undo = std::move(undo);
-    e.redo = std::move(redo);
-    std::lock_guard<std::recursive_mutex> l(m);
-    hist_.push(std::move(e), juce::Time::getMillisecondCounter());
 }
 
 void EditorModel::set_param(const Zone& z, const SampleParam& p, int v)
 {
-    job([this, z, p, v] {
-        int old = 0;
-        const bool have = current_param(z, p, old);
-        set_param_now(z, p, v);
-        if (have && old != v)
-            record(p.label, "s:" + z.sample + ":" + z.bank + ":" + std::to_string(p.p2) + ":" + std::to_string(p.sub) + ":" + std::to_string(p.sub2) + ":" + std::to_string(p.bit),
-                   [this, z, p, old] { set_param_now(z, p, old); }, [this, z, p, v] { set_param_now(z, p, v); });
-        changed();
-    });
-}
-
-void EditorModel::set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v)
-{
-    {
-        std::lock_guard<std::recursive_mutex> l(m);
-        auto& es = programs[prog_no].entries;
-        if (idx < 0 || idx >= int(es.size())) return;
-        es[size_t(idx)].ee[size_t(e.off)] = uint8_t(v & 255);
-    }
-    midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)}));
-    sleep_ms(30);
+    std::string target;
+    int ttype = 16;
+    if (!param_local(z, p, v, target, ttype)) return;
+    edit_job("s" + std::to_string(ttype) + target + "/" + std::to_string(p.p2) + "." + std::to_string(p.sub) + "." + std::to_string(p.sub2),
+             [this, z, p, v] { std::string t; int tt; param_local(z, p, v, t, tt); },
+             [this, target, ttype, p, v] { param_send(target, ttype, p, v); });
 }
 
 void EditorModel::set_easy(const std::string& prog_no, int idx, const EasyParam& e, int v)
 {
-    job([this, prog_no, idx, e, v] {
-        int old = -1;
-        {
-            std::lock_guard<std::recursive_mutex> l(m);
-            auto pit = programs.find(prog_no);
-            if (pit != programs.end() && idx >= 0 && idx < int(pit->second.entries.size())) old = pit->second.entries[size_t(idx)].ee[size_t(e.off)];
-        }
-        set_easy_now(prog_no, idx, e, v);
-        if (old >= 0 && old != (v & 255))
-            record(e.label, "e:" + prog_no + ":" + std::to_string(idx) + ":" + std::to_string(e.p4),
-                   [this, prog_no, idx, e, old] { set_easy_now(prog_no, idx, e, old); }, [this, prog_no, idx, e, v] { set_easy_now(prog_no, idx, e, v); });
-        changed();
-    });
+    std::string name;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto it = programs.find(prog_no);
+        if (it == programs.end() || idx < 0 || idx >= int(it->second.entries.size())) return;
+        name = it->second.entries[size_t(idx)].name;
+    }
+    edit_job("e" + prog_no + "/" + std::to_string(idx) + "/" + std::to_string(e.p4),
+             [this, prog_no, idx, e, v, name] {
+                 auto it = programs.find(prog_no);     // (still the same entry there)
+                 if (it == programs.end() || idx >= int(it->second.entries.size())) return;
+                 Entry& en = it->second.entries[size_t(idx)];
+                 if (en.name == name && size_t(e.off) < en.ee.size()) en.ee[size_t(e.off)] = uint8_t(v & 255);
+             },
+             [this, prog_no, idx, e, v] { midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)})); });
 }
 
-void EditorModel::set_zone_range(const Zone& z, int kl, int kh, int vl, int vh, int orig)
+void EditorModel::set_zone_range(const std::string& prog_no, const Zone& z, int kl, int kh, int vl, int vh, int orig)
 {
-    job([this, z, kl, kh, vl, vh, orig] {
-        auto byP = [](int p2, int off) -> const SampleParam* {
-            for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.off == off) return &p;
-            return nullptr;
-        };
-        std::vector<std::pair<const SampleParam*, int>> edits;
-        if (kl != z.raw.kl) edits.push_back({byP(11, 59), kl});
-        if (kh != z.raw.kh) edits.push_back({byP(10, 58), kh});
-        if (vl != z.raw.vl) edits.push_back({byP(38, 115), vl});
-        if (vh != z.raw.vh) edits.push_back({byP(37, 114), vh});
-        if (orig != z.orig) edits.push_back({byP(6, 46), orig});
-        for (auto [p, v] : edits) if (p) set_param_now(z, *p, v);
-        // a program limit narrower than the new range would hide it: widen the limit to the range
-        Entry e;
-        std::string pn;
-        {
-            std::lock_guard<std::recursive_mutex> l(m);
-            pn = prog;
-            const auto& es = programs[pn].entries;
-            if (z.idx >= int(es.size())) { changed(); return; }
-            e = es[size_t(z.idx)];
-        }
-        if (e.type == 16) {
-            auto ez = [](int p4) { for (const auto& x : ed::easy_params()) if (x.p4 == p4) return x; return ed::easy_params()[0]; };
-            if (e.ee[31] > kl) set_easy_now(pn, z.idx, ez(8), kl);
-            if (e.ee[30] < kh) set_easy_now(pn, z.idx, ez(7), kh);
-            if (e.ee[34] > vl) set_easy_now(pn, z.idx, ez(11), vl);
-            if (e.ee[33] < vh) set_easy_now(pn, z.idx, ez(10), vh);
-        }
-        status("", false);
-        changed();
-    });
+    auto byP = [](int p2, int off) -> const SampleParam* {
+        for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.off == off) return &p;
+        return nullptr;
+    };
+    std::vector<std::pair<const SampleParam*, int>> edits;
+    if (kl != z.raw.kl) edits.push_back({byP(11, 59), kl});
+    if (kh != z.raw.kh) edits.push_back({byP(10, 58), kh});
+    if (vl != z.raw.vl) edits.push_back({byP(38, 115), vl});
+    if (vh != z.raw.vh) edits.push_back({byP(37, 114), vh});
+    if (orig != z.orig) edits.push_back({byP(6, 46), orig});
+    for (auto [p, v] : edits) if (p) set_param(z, *p, v);
+    // a program limit narrower than the new range would hide it: widen the limit to the range
+    Entry e;
+    const std::string& pn = prog_no;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        const auto& es = programs[pn].entries;
+        if (z.idx < 0 || z.idx >= int(es.size())) return;
+        e = es[size_t(z.idx)];
+    }
+    if (e.type != 16 || e.ee.size() < 56) return;
+    auto ez = [](int p4) { for (const auto& x : ed::easy_params()) if (x.p4 == p4) return x; return ed::easy_params()[0]; };
+    if (e.ee[31] > kl) set_easy(pn, z.idx, ez(8), kl);
+    if (e.ee[30] < kh) set_easy(pn, z.idx, ez(7), kh);
+    if (e.ee[34] > vl) set_easy(pn, z.idx, ez(11), vl);
+    if (e.ee[33] < vh) set_easy(pn, z.idx, ez(10), vh);
 }
 
 // ---- program-wide settings and effects: read with parameter requests (a batch at a time), changed with object edits (P1 = 1) ----
@@ -1156,10 +1253,14 @@ std::vector<int> EditorModel::read_fx_params(const std::string& prog_no, int e, 
 
 void EditorModel::read_program_params(const std::string& prog_no)
 {
-    if (reading_pp_ == prog_no) return;
-    reading_pp_ = prog_no;
-    job([this, prog_no] { Turbo t(proc); read_program_params_job(prog_no); reading_pp_.clear(); changed(); },
-        [this](const std::string& err) { reading_pp_.clear(); status(err, false); });
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        if (reading_pp_ == prog_no) return;
+        reading_pp_ = prog_no;
+    }
+    auto done = [this] { std::lock_guard<std::recursive_mutex> l(m); reading_pp_.clear(); };
+    job([this, prog_no, done] { Turbo t(proc); read_program_params_job(prog_no); done(); changed(); },
+        [this, done](const std::string& err) { done(); status(err, false); });
 }
 
 void EditorModel::read_program_params_job(const std::string& prog_no)
@@ -1183,213 +1284,40 @@ void EditorModel::read_program_params_job(const std::string& prog_no)
     pparams[prog_no] = std::move(pp);
 }
 
-void EditorModel::set_prog_param_now(const std::string& prog_no, const std::vector<int>& P, int value, int size)
-{
-    { std::lock_guard<std::recursive_mutex> l(m); auto it = pparams.find(prog_no); if (it != pparams.end()) it->second.v[pkey(P)] = value; }
-    midi(cat({obj_select(prog_no, 20), obj_edit(P, uint32_t(value), size)}));
-    sleep_ms(30);
-}
-
 void EditorModel::set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size)
 {
-    job([this, prog_no, P, value, size] {
-        int old = 0;
-        bool have = false;
-        {
-            std::lock_guard<std::recursive_mutex> l(m);
-            auto it = pparams.find(prog_no);
-            if (it != pparams.end()) { auto vit = it->second.v.find(pkey(P)); if (vit != it->second.v.end()) { old = vit->second; have = true; } }
-        }
-        set_prog_param_now(prog_no, P, value, size);
-        if (have && old != value) {
-            std::string label = "Program parameter";
-            for (const auto& pp : ed::prog_params()) if (pkey({pp.p2, pp.p3, pp.p4}) == pkey(P) || pkey({pp.p2, pp.p3, pp.p4, 0}) == pkey(P)) { label = pp.label; break; }
-            record(label, "p:" + prog_no + ":" + pkey(P),
-                   [this, prog_no, P, old, size] { set_prog_param_now(prog_no, P, old, size); }, [this, prog_no, P, value, size] { set_prog_param_now(prog_no, P, value, size); });
-        }
-        changed();
-    });
-}
-
-void EditorModel::set_fx_param_now(const std::string& prog_no, int e, int k, int value)
-{
-    {
-        std::lock_guard<std::recursive_mutex> l(m);
-        auto it = pparams.find(prog_no);
-        if (it != pparams.end() && e < int(it->second.fx.size()) && k < int(it->second.fx[size_t(e)].size())) {
-            it->second.fx[size_t(e)][size_t(k)] = value;
-            it->second.fx_have[size_t(e)][size_t(k)] = true;
-        }
-    }
-    midi(cat({obj_select(prog_no, 20), obj_edit({1, 21, e, 5, k, 0}, uint32_t(value), 2)}));
-    sleep_ms(30);
+    const std::string k = pkey(P);
+    edit_job("p" + prog_no + "/" + k,
+             [this, prog_no, k, value] { auto it = pparams.find(prog_no); if (it != pparams.end()) it->second.v[k] = value; },
+             [this, prog_no, P, value, size] { midi(cat({obj_select(prog_no, 20), obj_edit(P, uint32_t(value), size)})); });
 }
 
 void EditorModel::set_fx_param(const std::string& prog_no, int e, int k, int value)
 {
-    job([this, prog_no, e, k, value] {
-        int old = 0;
-        bool have = false;
+    edit_job("f" + prog_no + "/" + std::to_string(e) + "." + std::to_string(k),
+             [this, prog_no, e, k, value] {
+                 auto it = pparams.find(prog_no);
+                 if (it == pparams.end() || e >= int(it->second.fx.size()) || k >= int(it->second.fx[size_t(e)].size())) return;
+                 it->second.fx[size_t(e)][size_t(k)] = value;
+                 it->second.fx_have[size_t(e)][size_t(k)] = true;
+             },
+             [this, prog_no, e, k, value] { midi(cat({obj_select(prog_no, 20), obj_edit({1, 21, e, 5, k, 0}, uint32_t(value), 2)})); });
+}
+
+void EditorModel::restore_fx(const std::string& prog_no, int e, int type, const std::vector<int>& values, const std::vector<bool>& have)
+{
+    set_fx_type(prog_no, e, type);
+    job([this, prog_no, e, type, values, have] {
+        for (int k = 0; k < int(values.size()) && k < ed::fx_type(type).count; k++) {
+            if (k >= int(have.size()) || !have[size_t(k)]) continue;
+            midi(cat({obj_select(prog_no, 20), obj_edit({1, 21, e, 5, k, 0}, uint32_t(values[size_t(k)]), 2)}));
+            sleep_ms(30);
+        }
         {
             std::lock_guard<std::recursive_mutex> l(m);
             auto it = pparams.find(prog_no);
-            if (it != pparams.end() && e < int(it->second.fx.size()) && k < int(it->second.fx[size_t(e)].size()) && it->second.fx_have[size_t(e)][size_t(k)]) {
-                old = it->second.fx[size_t(e)][size_t(k)];
-                have = true;
-            }
+            if (it != pparams.end() && e < int(it->second.fx.size())) { it->second.fx[size_t(e)] = values; it->second.fx_have[size_t(e)] = have; }
         }
-        set_fx_param_now(prog_no, e, k, value);
-        if (have && old != value)
-            record("Effect " + std::to_string(e + 1) + " parameter " + std::to_string(k + 1), "f:" + prog_no + ":" + std::to_string(e) + ":" + std::to_string(k),
-                   [this, prog_no, e, k, old] { set_fx_param_now(prog_no, e, k, old); }, [this, prog_no, e, k, value] { set_fx_param_now(prog_no, e, k, value); });
-    });
-}
-
-void EditorModel::undo()
-{
-    job([this] {
-        std::optional<EditHistory::Entry> e;
-        { std::lock_guard<std::recursive_mutex> l(m); e = hist_.take_undo(); }
-        if (!e) return;
-        try { e->undo(); } catch (...) { std::lock_guard<std::recursive_mutex> l(m); hist_.give_back_undo(*e); throw; }
-        const juce::String label = juce::String(e->label);
-        { std::lock_guard<std::recursive_mutex> l(m); hist_.done_undo(std::move(*e)); }
-        status("Undone: " + label + ".", false);
-        changed();
-    });
-}
-
-void EditorModel::redo()
-{
-    job([this] {
-        std::optional<EditHistory::Entry> e;
-        { std::lock_guard<std::recursive_mutex> l(m); e = hist_.take_redo(); }
-        if (!e) return;
-        try { e->redo(); } catch (...) { std::lock_guard<std::recursive_mutex> l(m); hist_.give_back_redo(*e); throw; }
-        const juce::String label = juce::String(e->label);
-        { std::lock_guard<std::recursive_mutex> l(m); hist_.done_redo(std::move(*e)); }
-        status("Done again: " + label + ".", false);
-        changed();
-    });
-}
-
-int EditorModel::wave_state(const std::string& sample)
-{
-    std::lock_guard<std::recursive_mutex> l(m);
-    auto it = waves_.find(sample);
-    return it == waves_.end() ? 0 : it->second.state;
-}
-
-const std::vector<int16_t>* EditorModel::wave_words(const std::string& sample, bool right)
-{
-    auto it = waves_.find(sample);
-    if (it == waves_.end() || it->second.state != 2) return nullptr;
-    const auto& v = right ? it->second.r : it->second.l;
-    return v.empty() ? nullptr : &v;
-}
-
-int EditorModel::sample_rate_of(const std::string& sample)
-{
-    auto it = samples.find(sample);
-    if (it == samples.end()) return 0;
-    for (const auto& p : ed::sample_params()) if (p.p2 == 7 && p.sub < 0) return read_param(p, it->second.block);
-    return 0;
-}
-
-void EditorModel::load_wave(const std::string& sample, bool again)
-{
-    {
-        std::lock_guard<std::recursive_mutex> l(m);
-        if (again) waves_.erase(sample);
-        auto& w = waves_[sample];
-        if (w.state == 1 || w.state == 2) return;
-        w.state = 1;
-    }
-    job([this, sample] {
-        Turbo t(proc);
-        try {
-            std::string wl, wr;
-            {
-                std::lock_guard<std::recursive_mutex> l(m);
-                auto it = samples.find(sample);
-                if (it == samples.end()) throw Fail("no sample " + sample);
-                wl = it->second.wave;
-                if (it->second.stereo) wr = it->second.wave_r;
-            }
-            status("Reading the wave " + juce::String(wl) + "…", true);
-            std::vector<int16_t> l = read_wave(wl), r;
-            if (!wr.empty()) r = read_wave(wr);
-            std::lock_guard<std::recursive_mutex> g(m);
-            size_t total = 0;
-            for (const auto& kv : waves_) total += kv.second.l.size() + kv.second.r.size();
-            if (total + l.size() + r.size() > (8u << 20))   // over ~16 MB: keep only this one
-                for (auto it = waves_.begin(); it != waves_.end();) { if (it->first != sample) it = waves_.erase(it); else ++it; }
-            auto& w = waves_[sample];
-            w.l = std::move(l);
-            w.r = std::move(r);
-            w.state = 2;
-            status("", false);
-        } catch (const std::exception& e) {
-            { std::lock_guard<std::recursive_mutex> g(m); waves_[sample].state = 3; }
-            status("The wave of " + juce::String(sample) + " could not be read: " + juce::String(e.what()), false);
-        }
-        changed();
-    });
-}
-
-bool EditorModel::group_copyable(const std::string& g) { return g != "Wave" && g != "In this program"; }
-bool EditorModel::param_copyable(const SampleParam& p)
-{
-    if (!group_copyable(p.group)) return false;
-    return !(p.p2 == 10 || p.p2 == 11 || p.p2 == 37 || p.p2 == 38 || p.p2 == 6);   // key range, velocity range, original key
-}
-
-bool EditorModel::copy_zone(const Zone& z, const std::string& group)
-{
-    if (!group_copyable(group)) return false;
-    std::vector<std::pair<int, int>> out;
-    const auto& all = ed::sample_params();
-    for (size_t i = 0; i < all.size(); i++) {
-        if (group != all[i].group || !param_copyable(all[i])) continue;
-        int v;
-        if (current_param(z, all[i], v)) out.push_back({int(i), v});
-    }
-    if (out.empty()) return false;
-    std::lock_guard<std::recursive_mutex> l(m);
-    clip_ = std::move(out);
-    clip_group_ = group;
-    clip_from_ = z.sample;
-    return true;
-}
-
-void EditorModel::paste_zone(const Zone& z, const std::string& group)
-{
-    std::vector<std::pair<int, int>> clip;
-    {
-        std::lock_guard<std::recursive_mutex> l(m);
-        if (clip_group_ != group) return;
-        clip = clip_;
-    }
-    job([this, z, clip, group] {
-        const auto& all = ed::sample_params();
-        // one step: the values the zone has now, to put back, and the values pasted
-        std::vector<std::pair<int, int>> before, after;
-        for (const auto& [i, v] : clip) {
-            if (i < 0 || i >= int(all.size())) continue;
-            int old;
-            if (!current_param(z, all[size_t(i)], old)) continue;
-            before.push_back({i, old});
-            after.push_back({i, v});
-        }
-        if (after.empty()) return;
-        status("Pasting the " + juce::String(group) + " settings on " + juce::String(z.sample) + "…", true);
-        auto apply = [this, z](std::vector<std::pair<int, int>> list) {
-            Turbo t(proc);
-            for (const auto& [i, v] : list) set_param_now(z, ed::sample_params()[size_t(i)], v);
-        };
-        apply(after);
-        record("Paste " + group, "", [apply, before] { apply(before); }, [apply, after] { apply(after); });
-        status("The " + juce::String(group) + " settings are on " + juce::String(z.sample) + ".", false);
         changed();
     });
 }
@@ -1420,7 +1348,6 @@ void EditorModel::link(const std::string& prog_no, const std::string& name, int 
 {
     if (on) status("Adding " + juce::String(name) + "…", true);
     job([this, prog_no, name, type, on, done] {
-        forget_history();
         size_t before;
         { std::lock_guard<std::recursive_mutex> l(m); before = programs[prog_no].entries.size(); }
         midi(obj_link(prog_no, 20, name, type, on));
@@ -1433,6 +1360,29 @@ void EditorModel::link(const std::string& prog_no, const std::string& name, int 
             if (std::getenv("ASERIES_LOG")) std::fprintf(stderr, "A-Series: link %s (%d) into program %s: the program still has %zu entries\n", name.c_str(), type, prog_no.c_str(), after);
             status("The sampler did not add " + juce::String(name) + " to this program. It may be in it already, or the program is full; a sample that belongs to a bank goes in with its bank.", false);
         } else status(done, false);
+        changed();
+    });
+}
+
+void EditorModel::relink(const std::string& prog_no, const Entry& was)
+{
+    link(prog_no, was.name, was.type, true);
+    job([this, prog_no, was] {
+        int idx = -1;
+        std::vector<std::pair<EasyParam, int>> edits;
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            auto& es = programs[prog_no].entries;
+            for (int i = 0; i < int(es.size()); i++) if (es[size_t(i)].name == was.name && es[size_t(i)].type == was.type) idx = i;
+            if (idx < 0 || was.ee.size() < 56 || es[size_t(idx)].ee.size() < 56) return;
+            for (const auto& e : ed::easy_params())
+                if (es[size_t(idx)].ee[size_t(e.off)] != was.ee[size_t(e.off)]) edits.push_back({e, was.ee[size_t(e.off)]});
+            for (const auto& [e, v] : edits) es[size_t(idx)].ee[size_t(e.off)] = uint8_t(v);
+        }
+        for (const auto& [e, v] : edits) {
+            midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)}));
+            sleep_ms(30);
+        }
         changed();
     });
 }
@@ -1512,7 +1462,6 @@ std::string short_name(const juce::File& f, std::set<std::string>& taken)
 void EditorModel::import_files(std::vector<juce::File> files, const std::string& prog_no, int key)
 {
     job([this, files, prog_no, key] {
-        forget_history();
         Turbo t(proc);
         const auto t0 = std::chrono::steady_clock::now();
         import_job(files, prog_no, key);
@@ -1673,7 +1622,6 @@ void EditorModel::loop_remix(const Zone& z, int variation, int slices)
 
 void EditorModel::loop_remix_job(const Zone& z, int variation, int slices)
 {
-    forget_history();
     if (!z.bank.empty()) throw Fail("A sample of a bank: remix the sample itself.");
     const Sample s = read_sample(z.sample, true);
     const auto param = [](int p2) -> const SampleParam& {
@@ -1736,6 +1684,84 @@ void EditorModel::loop_remix_job(const Zone& z, int variation, int slices)
            false);
 }
 
+// ==================================================================================================== the wave editor
+void EditorModel::load_wave(const std::string& sample)
+{
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        if (wave_loading_ == sample) return;
+        auto it = samples.find(sample);
+        if (it != samples.end() && waves.count(it->second.wave) && (it->second.wave_r.empty() || waves.count(it->second.wave_r))) return;
+        wave_loading_ = sample;
+        wave_failed_.clear();
+    }
+    job([this, sample] {
+        Turbo t(proc);
+        const Sample s = read_sample(sample);
+        for (const auto& w : {s.wave, s.wave_r}) {
+            if (w.empty() || wave(w)) continue;
+            status("Reading the wave " + juce::String(w) + "…", true);
+            auto data = std::make_shared<const std::vector<int16_t>>(read_wave(w));
+            std::lock_guard<std::recursive_mutex> l(m);
+            size_t held = data->size();                // (at most 256 MB kept: the others are read again when they are wanted)
+            for (const auto& [n, x] : waves) held += x->size();
+            if (held > (size_t(128) << 20)) waves.clear();
+            waves[w] = data;
+        }
+        { std::lock_guard<std::recursive_mutex> l(m); if (wave_loading_ == sample) wave_loading_.clear(); }
+        status("", false);
+        changed();
+    }, [this, sample](const std::string& err) {
+        { std::lock_guard<std::recursive_mutex> l(m); if (wave_loading_ == sample) wave_loading_.clear(); wave_failed_ = sample; }
+        status(err, false);
+    });
+}
+
+void EditorModel::slice_to_keys(const Zone& z, int slices, int key)
+{
+    job([this, z, slices, key] {
+        Turbo t(proc);
+        const Sample s = read_sample(z.sample, true);
+        const auto value = [&](int p2) { for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.sub < 0) return read_param(p, s.block); return 0; };
+        status("Reading the wave " + juce::String(s.wave) + "…", true);
+        std::vector<std::vector<int16_t>> ch;
+        for (const auto& w : {s.wave, s.wave_r}) {
+            if (w.empty()) continue;
+            const Wave have = wave(w);
+            ch.push_back(have ? *have : read_wave(w));
+        }
+        if (ch.size() == 2 && ch[1].size() != ch[0].size()) ch.resize(1);
+        const int rate = std::max(1000, value(7));
+        const size_t n = ch[0].size(), a = std::min(n, size_t(value(13))), b = std::min(n, size_t(value(15)));
+        const auto cuts = edtools::slice_points(ch[0], a, b, rate, slices);
+        if (cuts.size() < 3) throw Fail(slices ? "the sample is too short to slice" : "no separate hits found: choose a number of slices");
+        std::string base;
+        for (char c : z.sample) if (std::isalnum(uint8_t(c))) base += char(std::toupper(uint8_t(c)));
+        base = base.empty() ? "SLICE" : base.substr(0, 6);
+        const std::string no = empty_program();
+        const juce::File dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("aseries_slices_" + juce::Uuid().toString());
+        struct Del { juce::File d; ~Del() { d.deleteRecursively(); } } del{dir};
+        if (!dir.createDirectory()) throw Fail("could not make a folder for the slices");
+        std::vector<juce::File> files;
+        for (size_t i = 0; i + 1 < cuts.size(); i++) {
+            Audio au;
+            au.rate = rate;
+            for (const auto& x : ch) au.ch.emplace_back(x.begin() + long(cuts[i]), x.begin() + long(cuts[i + 1]));
+            const juce::File f = dir.getChildFile(juce::String(base) + juce::String(int(i) + 1).paddedLeft('0', 2) + ".WAV");
+            const Bytes wav = wav_bytes(au);
+            if (!f.replaceWithData(wav.data(), wav.size())) throw Fail("could not write " + f.getFullPathName().toStdString());
+            files.push_back(f);
+        }
+        import_job(files, no, std::min(key, 128 - int(files.size())));
+        name_program(no, z.sample);
+        { std::lock_guard<std::recursive_mutex> l(m); prog = no; sel = {}; }
+        load_program_objects(no);
+        status(juce::String(z.sample) + ": " + juce::String(int(files.size())) + " slices in program " + juce::String(no) + ", one key each from " +
+                   ed::note_name(std::min(key, 128 - int(files.size()))), false);
+        changed();
+    });
+}
+
 std::string EditorModel::run_keys(const std::vector<std::string>& steps, int timeout_ms)
 {
     proc.ed_keys(steps);
@@ -1748,6 +1774,26 @@ std::string EditorModel::run_keys(const std::vector<std::string>& steps, int tim
         sleep_ms(20);
     }
     return st < 0 ? (fail.empty() ? "?" : fail) : "";
+}
+
+bool EditorModel::current_param(const Zone& z, const SampleParam& p, int& out)
+{
+    std::lock_guard<std::recursive_mutex> l(m);
+    if (!z.bank.empty()) {
+        auto it = banks.find(z.bank);
+        if (it != banks.end() && bank_enabled(&it->second, p.p2)) { out = read_param(p, it->second.block); return true; }
+    }
+    auto it = samples.find(z.sample);
+    if (it == samples.end()) return false;
+    out = read_param(p, it->second.block);
+    return true;
+}
+
+bool EditorModel::group_copyable(const std::string& g) { return g != "Wave" && g != "In this program"; }
+bool EditorModel::param_copyable(const SampleParam& p)
+{
+    if (!group_copyable(p.group)) return false;
+    return !(p.p2 == 10 || p.p2 == 11 || p.p2 == 37 || p.p2 == 38 || p.p2 == 6);   // key range, velocity range, original key
 }
 
 bool EditorModel::save_page_file(const Zone& z, const std::string& group, const juce::File& f, std::string& err)
@@ -1767,11 +1813,11 @@ bool EditorModel::save_page_file(const Zone& z, const std::string& group, const 
     return true;
 }
 
-std::string EditorModel::load_page_file(const juce::File& f, std::string& err)
+std::string EditorModel::load_page_file(const juce::File& f, std::vector<std::pair<int, int>>& clip, std::string& err)
 {
+    clip.clear();
     const auto pg = zonetemplate::read(f.loadFileAsString().toStdString(), &err);
     if (!pg) return {};
-    std::vector<std::pair<int, int>> clip;
     const auto& all = ed::sample_params();
     for (const auto& it : pg->items)
         for (size_t i = 0; i < all.size(); i++) {
@@ -1782,10 +1828,6 @@ std::string EditorModel::load_page_file(const juce::File& f, std::string& err)
             }
         }
     if (clip.empty()) { err = "No setting in this file fits a page of this version."; return {}; }
-    std::lock_guard<std::recursive_mutex> l(m);
-    clip_ = std::move(clip);
-    clip_group_ = pg->group;
-    clip_from_ = f.getFileNameWithoutExtension().toStdString();
     return pg->group;
 }
 
@@ -1812,9 +1854,8 @@ void EditorModel::export_sample(const std::string& sample, const juce::File& f)
         }
         std::vector<int16_t> l, r;
         {
-            std::lock_guard<std::recursive_mutex> g(m);
-            auto w = waves_.find(sample);
-            if (w != waves_.end() && w->second.state == 2) { l = w->second.l; r = w->second.r; }
+            const Wave hl = wave(wl), hr = wr.empty() ? Wave() : wave(wr);
+            if (hl && (wr.empty() || hr)) { l = *hl; if (hr) r = *hr; }
         }
         if (l.empty()) {
             status("Reading the wave " + juce::String(wl) + "…", true);
@@ -1842,7 +1883,6 @@ void EditorModel::rename_sample(const std::string& from, const std::string& to)
 
 void EditorModel::rename_sample_job(const std::string& from, const std::string& to_in)
 {
-    forget_history();
     const std::string to = trim_name(to_in);
     if (to == from) return;
     if (!namefont::typeable(to))
@@ -1923,7 +1963,6 @@ std::vector<std::string> EditorModel::samples_in_no_bank()
 
 void EditorModel::bank_link_job(const std::string& bank, const std::string& sample, bool on)
 {
-    forget_history();
     // The sampler takes the link between a bank and a sample as it takes the one between a program and a sample: F0 43 1n 58 04, the upper
     // object (the bank, type 17), the lower (the sample, type 16) and 1 to link or 0 to unlink.  bZone, the old Windows editor, sent exactly
     // this for "add to bank" and "remove from bank".  Tried on the firmware: an unlinked sample stays in memory as a sample of its own and a
@@ -1967,18 +2006,11 @@ void EditorModel::rename_program(const std::string& prog_no, const std::string& 
 
 void EditorModel::rename_program_job(const std::string& prog_no, const std::string& to_in)
 {
-    forget_history();
     const std::string to = trim_name(to_in);
     if (!namefont::typeable(to, 8))
         throw Fail("A program name has 1 to 8 characters: letters, digits, spaces and punctuation (no backslash).");
     status("Renaming program " + juce::String(prog_no) + " to " + juce::String(to) + "…", true);
-    // the name, which a parameter change cannot set: the program's own dump sent back with it
-    Bytes d = request_bulk("PG", prog_no);
-    if (d.size() < 408) throw Fail("program " + prog_no + ": a short dump");
-    const Bytes nm = enc(to, 8);
-    std::copy(nm.begin(), nm.end(), d.begin() + 64);
-    send_bulk("PG", prog_no, d);
-    read_program(prog_no);
+    name_program(prog_no, to);
     std::string now;
     {
         std::lock_guard<std::recursive_mutex> l(m);

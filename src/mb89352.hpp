@@ -91,6 +91,7 @@ public:
     }
     // the board polls while a DMA transfer waits for its channel
     uint64_t next_event(uint64_t now) const { return select_due_ ? select_due_ : (xfer_ && xfer_dma_) ? now + 2000 : 0; }
+    int own_id() const { return id_; }                               // as the firmware set it (SelfID on DISK-Setup)
     bool irq() const { return (reg_[1] & 0x01) && ints_; }          // SCTL bit 0 = interrupt enable
     // Staged target states parsed during load before committing into host-attached ScsiDisk instances.
     struct StagedTargets {

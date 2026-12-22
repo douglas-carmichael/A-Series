@@ -14,7 +14,7 @@ const code = [
   cut("  const PP = (p2", "  const NOTE = ["),
 ].join("\n");
 const mark = (name) => { const f = () => ""; f.kind = name; return f; };
-const env = { signed: mark("signed"), chName: mark("chName"), panName: mark("panName"), ccName: mark("ccName"), noteName: mark("noteName"), String: mark("plain") };
+const env = { signed: mark("signed"), chName: mark("chName"), panName: mark("panName"), ccName: mark("ccName"), noteName: mark("noteName"), String: Object.assign((v) => String(v), { kind: "plain" }) };   // (the tables also use it to make names)
 const fn = new Function(...Object.keys(env), code + "\nreturn { SAMPLE, EASY, FX, VT, PROG, FXC, OUT1, OUT2, FXOUT, FILTER, BEND, LOOP, SFUNC, CTYPE };");
 const D = fn(...Object.values(env));
 

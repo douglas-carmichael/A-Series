@@ -154,27 +154,61 @@ disk again).
 
 ![The A-Series editor](docs/images/editor.png)
 
-The editor communicates with the emulator over an accelerated MIDI connection. It's at least 8 times faster than editing the
-original, but you'll have to be patient if you're used to lightning-fast, modern editors.
+The editor communicates with the emulator over an accelerated MIDI connection. A change shows at once and is sent in the
+background; while one waits, a newer value of the same parameter takes its place, so a knob can be dragged live.
 
 **Opening it:** the EDITOR rocker opens it in its own window, over the host's windows. Close it with its close button or the rocker
 again. It is resizable, drawn at the panel's scale (the plug-in's width ÷ 1400) times its own **Size** menu (75–300 %, next to Read
 memory). The project keeps whether it is open, where it is, its size and Size.
 
-**What it does:** the same as the page's editor (see [The editor on the page](#the-editor-on-the-page)): programs and samples, the
-keyboard map, every sample parameter, the program's settings and effects, and WAV / AIFF files dropped on the map.
+**What it does:** all that the page's editor does (see [The editor on the page](#the-editor-on-the-page)), and:
+
+- **Browser** (left): Programs, Samples and Banks with a search. Click a program to open it (the sampler switches to it too),
+  double-click or drag a sample or bank to add it.
+- **Keymap:** shift- or cmd/ctrl-click, or drag a rectangle, to select several zones; edits and drags then go to all of them. Drag
+  an edge, the zone, or the root marker (the triangle). Click again to reach a zone underneath. Arrow keys move the selection
+  (shift: an octave, or 12 velocities), Delete removes it. Cmd/ctrl-scroll or pinch zooms, scroll moves. A right-click has the
+  mapping tools: one key each, fill the gaps, velocity layers, root from the sample's name.
+- **Zones:** the same zones as a table; drag or type the values.
+- **Waveform:** the start, end and loop points to drag, with snap to zero crossings and a view of the loop's join. The wave is
+  copied straight out of the emulated sample memory, in well under a second at any length. Only when the firmware's record of it is not
+  found there does the editor ask for a MIDI dump (minutes for a long wave).
+- **Pages** (below): the sample's on the left of the rule, the program's on the right. Double-click a knob to type a value, shift-drag
+  for fine steps. A dot of the bank's colour marks a value that belongs to the zone's bank. **Copy** and
+  **Paste** (cmd/ctrl-C and V) move a page's values to other zones, and **File…** keeps a page as a text file (`ZoneTemplate.h`,
+  "A-Series zone settings 1") or loads one. The key and velocity range, the root key and the Wave page stay with their zone.
+- **Banks:** Mapping has *Take this sample out* and *Put a sample in…* for a zone that plays through a bank; a right-click on a sample
+  has the same. The editor sends the sampler's link message (`F0 43 1n 58 04`, bank, sample, 1 or 0). A sample is in one bank at most;
+  taken out, it stays in memory. Removing a zone from the program takes its whole bank out.
+- **Save as WAV…** (Wave, or a right-click on a sample): 16-bit, with the sampling rate, root key and loop.
+- **Root key** is what the sampler's own screens and manual call the original key.
+- **Live FX…** (at the top in A-Series FX; *New program…* on the Audio in page in both plug-ins) makes a program that plays the audio
+  input, in stereo, through effects 1→2→3, and selects it on the sampler. It starts blank or from one of four chains. It takes the first
+  program that has no samples and whose audio input is off, so an effects program is not taken for an empty one.
+- **Dropped files** go to the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
+- **Undo / Redo** (cmd/ctrl-Z, shift-cmd/ctrl-Z): 200 steps. Not for renames, imports, banks and the wave tools.
+- **Wave tools:** auto trim and loop, loop remix, and slice to keys (at the hits, or 4 to 64 equal slices, in a new program).
+- **Keyboard:** the lower on a key you click, the louder; bend and modulation wheels at its left; notes from the host light up.
+
+What Falcon or Kontakt have and this does not is what the firmware cannot do: scripting, time stretching, streaming from disk,
+synthesis oscillators, more than one filter and three envelopes a voice.
 
 **How it works:**
 
 - `plugin/source/EditorModel.cpp` talks to the firmware the way `web/aseries_editor.js` does: the same SysEx. While it transfers,
   MIDI port A runs 8 times faster, Bulk Protect is off, the bulk box is confirmed, and its replies are kept from the host's MIDI OUT.
 
-- `plugin/source/EditorView.cpp` draws it.
+- `plugin/source/EditorView.cpp` is the window: the pages, the selection and the undo steps. `EditorViews.cpp` has the map, the
+  keyboard, the table and the waveform, `EditorWidgets.cpp` the knobs and curves, `EditorTools.h` the arithmetic, `EditorTheme.h`
+  the colours.
+- Read memory reads the programs in the sampler's list and the one shown, then the other programs in the background: the list does
+  not say what was put into a program since it was loaded. That runs ahead only while nothing sounds.
 - The parameter, effect and value tables come from the page's editor. After changing them there, run
   `node tools/gen_editor_data.js web/aseries_editor.js plugin/source/EditorData.inc`.
 
-**Dropped files** go in through a FAT16 transfer disk on a free SCSI id (the highest free of 6, 5, 3, 2) and the firmware's own
-DISK > Import. In the plug-in this key script runs in real time, so leave the panel alone for those few seconds. The transfer disk
+**Dropped files** go in through a FAT16 transfer disk on a free SCSI id (the highest free of 6, 5, 3, 2 that is not the
+sampler's own, 6 by default) and the firmware's own DISK > Import. In the plug-in this key script runs in real time, so leave the
+panel alone for those few seconds. The transfer disk
 is there only for the import: afterwards it is unmounted and leaves the bus.
 
 ### The file browser
@@ -461,26 +495,10 @@ The editor appears under the panel (`web/aseries_editor.js`, built in).
 
 - **Read memory** lists the samples and sample banks in memory, and the programs.
 - **The keyboard map:** pick a program to see its samples on it (keys across, velocity up; overlapping zones are layers).
-  - Drag a zone's edges to change its key or velocity range; drag the zone to move it (its original key moves with it).
+  - Drag a zone's edges to change its key or velocity range; drag the zone to move it (its root key moves with it).
   - Click a zone to edit every sample parameter (mapping, pitch, filter, amplitude, LFO, wave, outputs, controls) and the program's
     offsets for it.
   - Drag a sample or bank from the lists onto the map to put it in the program; **Remove from program** (or Delete) takes it out.
-  - A sample that belongs to a bank has **Take out of bank** under its name (Mapping), and a list of the samples that are in no bank
-    with **Add to bank** to put another one in. The editor sends the sampler's link message (`F0 43 1n 58 04`, bank, sample, 1 or 0 -
-    the one that links a sample to a program, with the bank as the upper object, as the old bZone editor did); a sample taken out stays
-    in memory as one of its own, and the sampler ignores a link for a sample that is in another bank (one bank at most). The bank, and so
-    every program that uses it, keeps the others. (Remove from program takes the whole bank out of the program; the sampler's
-    COMMAND > DELETE and MOVE work on a whole sample or bank.)
-  - **Wave** tab: the wave is read from the sampler the first time the tab is shown and drawn with the start, loop start, loop end and end
-    as markers to drag (the wheel zooms, a drag on the wave moves along it, a double click shows it whole; "Snap to zero crossing" puts a
-    marker on the nearest rising zero crossing). The new points are sent when the drag ends. **Save as WAV** writes the sample with its
-    sampling rate, original key and loop.
-  - **Undo / redo** (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Y, or the row at the top): sample, easy-edit, program and effect parameters; a knob
-    dragged is one step. The list is cleared when the memory is read again or a link, import, trim, remix or rename changes it.
-  - **Copy / paste of a page** (Ctrl/Cmd+C and V, or the row on each page of a sample): the settings of the page onto another sample.
-    The key and velocity range, the original key and the Wave page are left out (they belong to one sample and its wave). **Save this page
-    to a file / Load a page from a file** keep a page as a text file (`ZoneTemplate.h`, "A-Series zone settings 1").
-  - Files dropped on the editor are mapped by the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
   - Click the keys under the map to play.
 - **Whole program:** level, transpose, portamento and the effect connection (Program); the effects with every parameter of each
   type, named as on the sampler's screen (Effects); the program LFO and step wave; the four program controls; the AD input; the
@@ -490,7 +508,7 @@ The editor appears under the panel (`web/aseries_editor.js`, built in).
 file covers the keyboard with its root where it was dropped; several go one key each from there.
 
 - They go the A4000's own way, through DISK > Import: the editor writes them as 16-bit WAVs onto a small FAT16 disk at a free SCSI id
-  (the highest free of 6, 5, 3, 2: Import takes the last drive), mounts it, imports each file and takes the disk away again
+  (the highest free of 6, 5, 3, 2 but the sampler's own: Import takes the last drive), mounts it, imports each file and takes the disk away again
   (docs/FINDINGS.md 22).
 
 - A sample is named after the first 8 letters and digits of its file ("Kick A.wav" becomes KICKA).
@@ -614,7 +632,11 @@ Example: `--script "DISK,F5,E2:1,W500,M903C64,F6/1000,S:lcd.png"`.
 ## Tests
 
 - `ctest --test-dir build`: the SCSI block store, the AIEB1's outputs and WAV, the made disks (zips to floppies and hard disks), the
-  folder drive, and the FAT images (with Node).
+  folder drive, the FAT images (with Node), and the editor's arithmetic (`editor_tools`).
+- `editor_view` (`aseries_editor_view_test`, with `-DASERIES_PLUGIN_TESTS=ON`): the editor's window on a made-up memory: a control for
+  every parameter, edits of several zones, undo, the mouse on the map and the waveform. With `ASERIES_TEST_FW=FOLDER` (the firmware)
+  also on the emulated sampler: files imported, edits read back, a wave read, sliced and played. `ASERIES_TEST_SHOTS=FOLDER` writes
+  pictures of every page.
 
 - **Plug-in test hosts** (`-DASERIES_PLUGIN_TESTS=ON`):
 

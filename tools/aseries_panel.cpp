@@ -1324,7 +1324,7 @@ int main(int argc, char **argv)
             ed_pending_sent = ~size_t(0);
         } else if (cmd == "ed-free-id") {                 // the SCSI id for the editor's transfer disk: the highest free one of 6, 5, 3, 2
             int id = -1;
-            for (int k : {6, 5, 3, 2}) { auto it = scsi.find(k); if (it == scsi.end() || it->second.name == "A4K-EDITOR.img") { id = k; break; } }   // (never 0, INTERNAL's 1 or the CD's 4; the highest free: Import takes the last mounted drive)
+            for (int k : {6, 5, 3, 2}) { if (board && k == board->scsi_own_id()) continue; auto it = scsi.find(k); if (it == scsi.end() || it->second.name == "A4K-EDITOR.img") { id = k; break; } }   // (never 0, INTERNAL's 1 or the CD's 4; the highest free: Import takes the last mounted drive)
             ws.send_text(cid, "ed-free-id " + std::to_string(id));
         } else if (cmd == "ed-keys") {                    // ed-keys STEP,STEP..: KEY (pressed 150 ms), KNOBn (pushed), En:d (encoder), Wms
             std::string list; in >> list;

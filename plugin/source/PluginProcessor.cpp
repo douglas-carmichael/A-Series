@@ -229,8 +229,8 @@ void Processor::load_settings()
     set_look(true, {pf.getIntValue("fb_contrast", 50), pf.getIntValue("fb_hue", 100), pf.getBoolValue("fb_inv", true)});
     // the sizes last used (a project's own, when it has them, replace these in setStateInformation)
     editor_width = pf.getIntValue("ui_width", 0);
-    ed_w = pf.getIntValue("ui_ed_w", 1200);
-    ed_h = pf.getIntValue("ui_ed_h", 760);
+    ed_w = pf.getIntValue("ui_ed_w", 1280);
+    ed_h = pf.getIntValue("ui_ed_h", 820);
     ed_size = pf.getIntValue("ui_ed_size", 100);
     set_size = pf.getIntValue("ui_set_size", 0);
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
@@ -951,6 +951,7 @@ void Processor::publish(Engine& e, bool force)
     const int w = std::min(f.width, 320), h = std::min(f.height, 80);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) lcd[size_t(y * 320 + x)] = f.at(x, y) ? 1 : 0;
+    scsi_own_ = e.board->scsi_own_id();
     const uint32_t leds = ~uint32_t(e.board->latch(0xB)) & 0x3FFFu;
     const bool busy = (e.board->fdc_control() & 0x30) == 0x20;
     std::lock_guard<std::mutex> l(out_m_);
@@ -1233,6 +1234,9 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         if (len >= 3 && (raw[0] & 0xF0) == 0xB0
             && enc_midi.process(int(raw[0] & 0x0F), int(raw[1] & 0x7F), int(raw[2] & 0x7F), enc_d))
             return;
+        const int st = raw[0] & 0xF0;                  // (the keys held, for the editor's keyboard)
+        if (len >= 3 && (st == 0x90 || st == 0x80)) note_seen(raw[1] & 0x7F, st == 0x90 && raw[2] > 0);
+        else if (len >= 3 && st == 0xB0 && (raw[1] == 120 || raw[1] == 123)) for (auto& w : notes_) w = 0;
         events.emplace_back(pos, std::string(reinterpret_cast<const char*>(raw), size_t(len)));
     };
     RtMidiRing::Msg queued_midi;
@@ -1345,6 +1349,11 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     const bool want_fade_out = fade_req || fast_req;
     fader_.apply_running_block(out_ch, n, hr, want_fade_out, eng_transition, pre_dac_sounding);
     rt_audio_quiet_.store(fader_.is_quiet_for_pause(hr), std::memory_order_release);
+    for (int c = 0; c < std::min(2, nch); c++) {
+        const float pk = buffer.getMagnitude(c, 0, n);
+        if (pk > peak_[size_t(c)].load()) peak_[size_t(c)] = pk;
+        if (pk > 0.0003f) loud_ms_ = now_ms();         // (-70 dB)
+    }
     e.fifo.erase(e.fifo.begin(), e.fifo.begin() + 2 * std::min(used, avail));
 }
 
@@ -1981,6 +1990,7 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     t.setProperty("ed_w", ed_w.load(), nullptr);
     t.setProperty("ed_h", ed_h.load(), nullptr);
     t.setProperty("ed_size", ed_size.load(), nullptr);
+    t.setProperty("ed_split", ed_split.load(), nullptr);
     t.setProperty("set_size", set_size.load(), nullptr);
     t.setProperty("lcd_contrast", lcd_contrast.load(), nullptr);
     t.setProperty("lcd_hue", lcd_hue.load(), nullptr);
@@ -2133,6 +2143,7 @@ void Processor::setStateInformation(const void* data, int size)
     ed_h = int(t.getProperty("ed_h", ed_h.load()));
     ed_size = int(t.getProperty("ed_size", ed_size.load()));
     set_size = int(t.getProperty("set_size", set_size.load()));
+    ed_split = int(t.getProperty("ed_split", ed_split.load()));
     set_look(false, {int(t.getProperty("lcd_contrast", 50)), int(t.getProperty("lcd_hue", 0)), bool(t.getProperty("lcd_inv", false))});
     set_look(true, {int(t.getProperty("fb_contrast", 50)), int(t.getProperty("fb_hue", 100)), bool(t.getProperty("fb_inv", true))});
     multi_out = bool(t.getProperty("multi_out", false));
@@ -2446,6 +2457,17 @@ void Processor::ed_send(std::vector<uint8_t> bytes)
     queue([b = std::move(bytes)](Engine& e) { e.board->serial_input(std::string(b.begin(), b.end()), 0); });
 }
 
+bool Processor::read_wave(const std::string& name16, std::vector<int16_t>& out)
+{
+    struct Result { std::promise<bool> done; std::vector<int16_t> words; };   // (shared: a machine that has stopped never answers)
+    const auto r = std::make_shared<Result>();
+    auto f = r->done.get_future();
+    queue([r, name16](Engine& e) { r->done.set_value(e.board->read_wave(name16, r->words)); });
+    if (f.wait_for(std::chrono::seconds(3)) != std::future_status::ready || !f.get()) return false;
+    out = std::move(r->words);
+    return true;
+}
+
 void Processor::ed_receive(std::vector<uint8_t>& out)
 {
     std::lock_guard<std::mutex> l(ed_m_);
@@ -2458,7 +2480,7 @@ int Processor::ed_free_id() const
     std::vector<int> used;                              // (0 the hard-disk image's, 1 INTERNAL's, 4 the CD-ROM's)
     {
         std::lock_guard<std::mutex> l(media_m_);
-        used = {kHdId, kInternalId, kCdId, media_.folder_id};
+        used = {kHdId, kInternalId, kCdId, media_.folder_id, scsi_own_.load()};   // (and the sampler's own, 6 unless SelfID was changed)
     }
     for (int k : {6, 5, 3, 2})                         // the highest free: the Import page takes the last mounted drive
         if (std::find(used.begin(), used.end(), k) == used.end()) return k;   // (the editor's own disk is replaced)
@@ -2515,9 +2537,30 @@ void Processor::set_look(bool fb, look::Look l)
     look_seq++;
 }
 
-void Processor::play_note(int key, bool on)
+void Processor::note_seen(int key, bool on)
 {
-    const char m[3] = {char(on ? 0x90 : 0x80), char(key & 0x7F), char(on ? 0x64 : 0)};
+    const uint32_t bit = 1u << (key & 31);
+    auto& w = notes_[size_t((key >> 5) & 3)];
+    if (on) w |= bit;
+    else w &= ~bit;
+}
+
+bool Processor::quiet() const
+{
+    for (const auto& w : notes_) if (w.load()) return false;
+    return now_ms() - loud_ms_.load() > 500;
+}
+
+void Processor::play_program(int n)
+{
+    const char m[2] = {char(0xC0), char(n & 0x7F)};
+    queue([s = std::string(m, 2)](Engine& e) { e.board->serial_input(s, 0); });
+}
+
+void Processor::play_note(int key, bool on, int velocity)
+{
+    note_seen(key & 0x7F, on);
+    const char m[3] = {char(on ? 0x90 : 0x80), char(key & 0x7F), char(on ? std::clamp(velocity, 1, 127) : 0)};
     queue([s = std::string(m, 3)](Engine& e) { e.board->serial_input(s, 0); });
 }
 
