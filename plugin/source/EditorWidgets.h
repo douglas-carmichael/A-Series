@@ -62,8 +62,8 @@ private:
 class Knob : public Control {
 public:
     Knob(P p, juce::Colour c) : Control(std::move(p)), c_(c) { setWantsKeyboardFocus(true); setRepaintsOnMouseActivity(true); }
-    int want_w() const override { return 78; }
-    int want_h() const override { return 84; }
+    int want_w() const override { return 166; }
+    int want_h() const override { return 48; }
     bool knob() const override { return true; }
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
@@ -76,6 +76,9 @@ public:
     void focusLost(FocusChangeType) override { repaint(); }
 
 private:
+    static constexpr float TRACK_PAD = 9;
+    double acc_x_ = 0;
+    float last_x_ = 0;
     juce::Colour c_;
     double wheel_ = 0;
 };
@@ -147,7 +150,7 @@ public:
     int want_h() const override { return 118; }
 
 protected:
-    juce::Rectangle<float> area() const { return getLocalBounds().toFloat().reduced(8, 8); }
+    juce::Rectangle<float> area() const { return getLocalBounds().toFloat().reduced(3.5f); }   // (the 2 px outline and 1.5 px)
     void back(juce::Graphics& g) const;
     void fill_line(juce::Graphics& g, const juce::Path& line, float base) const;
     void dot(juce::Graphics& g, juce::Point<float> p, bool hot) const;

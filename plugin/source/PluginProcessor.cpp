@@ -233,6 +233,7 @@ void Processor::load_settings()
     ed_h = pf.getIntValue("ui_ed_h", 820);
     ed_size = pf.getIntValue("ui_ed_size", 100);
     set_size = pf.getIntValue("ui_set_size", 0);
+    ui_dark = pf.getBoolValue("ui_dark", false);
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
@@ -251,6 +252,7 @@ void Processor::remember_layout()
     pf.setValue("ui_ed_h", ed_h.load());
     pf.setValue("ui_ed_size", ed_size.load());
     pf.setValue("ui_set_size", set_size.load());
+    pf.setValue("ui_dark", ui_dark.load());
     pf.saveIfNeeded();
 }
 

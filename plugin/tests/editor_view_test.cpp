@@ -20,6 +20,7 @@
 #include "EditorView.h"
 #include "EditorViews.h"
 #include "PluginProcessor.h"
+#include "EditorTheme.h"
 
 using namespace aseries;
 
@@ -212,7 +213,7 @@ void run_made_up()
         juce::StringArray have;
         ui([&] { view->show("Keymap", pg); have = view->shown_params(); });
         shot(*view, "page " + pg);
-        static const std::map<juce::String, const char*> group = {{"Mapping", "Mapping"}, {"Pitch", "Pitch"}, {"Filter", "Filter"}, {"Amp", "Amplitude"}, {"LFO", "LFO"}, {"Wave", "Wave"}, {"Output", "Output"}, {"Modulation", "Controls"}};
+        static const std::map<juce::String, const char*> group = {{"Mapping", "Mapping"}, {"Pitch", "Pitch"}, {"Filter", "Filter"}, {"Amplitude", "Amplitude"}, {"LFO", "LFO"}, {"Wave", "Wave"}, {"Output", "Output"}, {"Controls", "Controls"}};
         if (const auto it = group.find(pg); it != group.end()) {
             juce::StringArray missing;
             for (const auto& p : ed::sample_params()) if (juce::String(p.group) == it->second && !have.contains(p.label)) missing.add(p.label);
@@ -228,6 +229,15 @@ void run_made_up()
 
     ui([&] { view->show("Keymap", "Filter"); view->select_zones(0, 3); });
     shot(*view, "three zones");
+    // the two palettes: the editor follows the preference (its timer), and the page keeps its controls
+    for (const bool dark : {true, false}) {
+        juce::StringArray before, after;
+        ui([&] { before = view->shown_params(); Processor::ui_dark = dark; });
+        juce::Thread::sleep(200);
+        ui([&] { after = view->shown_params(); });
+        check(th::dark_now == dark && after == before, juce::String(dark ? "dark" : "light") + " colours, the page unchanged");
+        shot(*view, dark ? "three zones dark" : "three zones light");
+    }
     bool set = false;
     ui([&] { set = view->set_shown("Cutoff", 33); });
     check(set && value(m, "PIANO C1", "Cutoff") == 33 && value(m, "PIANO C2", "Cutoff") == 33 && value(m, "PIANO C3 soft", "Cutoff") == 33 && value(m, "PIANO C4", "Cutoff") == 70, "a change goes to the selected zones only");
@@ -266,7 +276,7 @@ void run_made_up()
             cut = value(m, "PIANO C2", "Cutoff");
             saved = m.save_page_file(m.zones(m.prog)[0], "Filter", f, err);
             view->select_zones(1, 1);
-            view->show("Keymap", "Amp");
+            view->show("Keymap", "Amplitude");
             loaded = view->load_page(f);
         });
         check(saved && loaded && cut != 21 && value(m, "PIANO C2", "Cutoff") == 21, "a page saved in a file and loaded onto another zone (" + juce::String(cut) + " to " + juce::String(value(m, "PIANO C2", "Cutoff")) + ")");
@@ -286,7 +296,7 @@ void run_made_up()
     }
     ui([&] { view->show("Waveform", "Wave"); view->select_zones(3, 1); });
     shot(*view, "waveform");
-    ui([&] { view->show("Zones", "Amp"); });
+    ui([&] { view->show("Zones", "Amplitude"); });
     shot(*view, "zone list");
     ui([&] { view->setSize(980, 620); view->show("Keymap", "Filter"); });
     shot(*view, "smallest");
@@ -369,11 +379,11 @@ void run_live(const juce::File& dir, const juce::String& fw)
         if (names.size() >= 4) {
             const int level0 = value(m, names[1], "Level");
             // a knob dragged over four zones, a range, a level that is undone
-            ui([&] { for (int v = 100; v >= 40; v--) view->set_shown("Cutoff", v); view->show("", "Amp"); view->select_zones(1, 1); view->set_shown("Level", 55); });
-            ui([&] { view->undo(); view->show("", "Mapping"); view->set_shown("Key high", 70); view->set_shown("Key low", 50); view->show("", "Settings"); });
+            ui([&] { for (int v = 100; v >= 40; v--) view->set_shown("Cutoff", v); view->show("", "Amplitude"); view->select_zones(1, 1); view->set_shown("Level", 55); });
+            ui([&] { view->undo(); view->show("", "Mapping"); view->set_shown("Key high", 70); view->set_shown("Key low", 50); view->show("", "Program"); });
             check(wait(60000, [&] { return m.pparams.count(m.prog) != 0; }), "program settings read");
             settle(60000);
-            ui([&] { view->show("", "Settings"); view->set_shown("Program level", 77); view->show("", "Effects"); });
+            ui([&] { view->show("", "Program"); view->set_shown("Program level", 77); view->show("", "Effects"); });
             settle(60000);
             shot(*view, "live 2 effects");
             const std::string prog = m.prog;
@@ -388,7 +398,7 @@ void run_live(const juce::File& dir, const juce::String& fw)
             check(all, "the cutoff arrived in all four samples");
             check(value(m, names[1], "Level") == level0, "the undone level is back in the sampler");
             check(value(m, names[1], "Key high") == 70 && value(m, names[1], "Key low") == 50, "the key range arrived");
-            ui([&] { view->show("", "Settings"); });
+            ui([&] { view->show("", "Program"); });
             check(wait(60000, [&] { return m.pparams.count(prog) && m.pparams[prog].v.count(EditorModel::pkey({1, 0, 0, 0, 0, 0})) + m.pparams[prog].v.size() > 0; }), "program settings read again");
             settle(60000);
             int level = -1;

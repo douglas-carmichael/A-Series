@@ -226,6 +226,7 @@ public:
     std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1280}, ed_h{820}, ed_size{100};
     std::atomic<int> ed_split{46};                     // the editor: how much of its height the map has (%)
     std::atomic<int> set_size{0};                      // Settings' window: its Size in % (0: as the panel, the first time)
+    inline static std::atomic<bool> ui_dark{false};    // the editor's colours, for every instance: false = the light page
 
 private:
     void note_seen(int key, bool on);

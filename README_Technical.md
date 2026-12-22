@@ -165,6 +165,7 @@ memory). The project keeps whether it is open, where it is, its size and Size.
 
 - **Browser** (left): Programs, Samples and Banks with a search. Click a program to open it (the sampler switches to it too),
   double-click or drag a sample or bank to add it.
+- **Colours:** **Dark mode** / **Light mode** at the top switches between the light page and the dark palette. The choice is kept for every instance.
 - **Keymap:** shift- or cmd/ctrl-click, or drag a rectangle, to select several zones; edits and drags then go to all of them. Drag
   an edge, the zone, or the root marker (the triangle). Click again to reach a zone underneath. Arrow keys move the selection
   (shift: an octave, or 12 velocities), Delete removes it. Cmd/ctrl-scroll or pinch zooms, scroll moves. A right-click has the
@@ -173,7 +174,7 @@ memory). The project keeps whether it is open, where it is, its size and Size.
 - **Waveform:** the start, end and loop points to drag, with snap to zero crossings and a view of the loop's join. The wave is
   copied straight out of the emulated sample memory, in well under a second at any length. Only when the firmware's record of it is not
   found there does the editor ask for a MIDI dump (minutes for a long wave).
-- **Pages** (below): the sample's on the left of the rule, the program's on the right. Double-click a knob to type a value, shift-drag
+- **Pages** (below): a row of tabs for the sample and one for the whole program. Double-click a slider to type a value, shift-drag
   for fine steps. A dot of the bank's colour marks a value that belongs to the zone's bank. **Copy** and
   **Paste** (cmd/ctrl-C and V) move a page's values to other zones, and **File…** keeps a page as a text file (`ZoneTemplate.h`,
   "A-Series zone settings 1") or loads one. The key and velocity range, the root key and the Wave page stay with their zone.
@@ -182,7 +183,7 @@ memory). The project keeps whether it is open, where it is, its size and Size.
   taken out, it stays in memory. Removing a zone from the program takes its whole bank out.
 - **Save as WAV…** (Wave, or a right-click on a sample): 16-bit, with the sampling rate, root key and loop.
 - **Root key** is what the sampler's own screens and manual call the original key.
-- **Live FX…** (at the top in A-Series FX; *New program…* on the Audio in page in both plug-ins) makes a program that plays the audio
+- **Live FX…** (at the top in A-Series FX; *New program…* on the AD input page in both plug-ins) makes a program that plays the audio
   input, in stereo, through effects 1→2→3, and selects it on the sampler. It starts blank or from one of four chains. It takes the first
   program that has no samples and whose audio input is off, so an effects program is not taken for an empty one.
 - **Dropped files** go to the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
