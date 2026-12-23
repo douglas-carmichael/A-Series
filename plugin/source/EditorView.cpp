@@ -24,7 +24,7 @@ const juce::String ELLIPSIS = juce::String::fromUTF8("…");
 
 struct Page { const char* title; const char* group; bool program; const char* brief = nullptr; };   // brief: the short name   // group: the parameter tables' name for it
 const Page PAGES[] = {{"Mapping", "Mapping", false}, {"Pitch", "Pitch", false}, {"Filter", "Filter", false}, {"Amplitude", "Amplitude", false, "Amp"}, {"LFO", "LFO", false},
-    {"Wave", "Wave", false}, {"Output", "Output", false}, {"Controls", "Controls", false, "Modulation"}, {"In this program", "In this program", false, "Offsets"},
+    {"Wave", "Wave", false}, {"Output", "Output", false}, {"Controls", "Controls", false, "Modulation"}, {"Easy Edit", "Easy Edit", false},
     {"Program", "Program", true, "Settings"}, {"Effects", "Effects", true}, {"Program LFO", "Program LFO", true}, {"Program controls", "Program controls", true, "Controllers"},
     {"AD input", "AD input", true, "Audio in"}, {"MIDI", "MIDI", true}};
 
@@ -206,7 +206,7 @@ private:
 
 std::unique_ptr<Control> make_control(const P& p, juce::Colour c)
 {
-    if (p->show.labels) return std::make_unique<Choice>(p);
+    if (p->show.labels || p->show.list) return std::make_unique<Choice>(p);
     if (p->min == 0 && p->max == 1) return std::make_unique<Switch>(p, c);
     if (p->max - p->min > 4000) return std::make_unique<Number>(p);
     return std::make_unique<Knob>(p, c);
@@ -727,8 +727,7 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         if (it == model.programs.end() || z.idx < 0 || z.idx >= int(it->second.entries.size())) return 0;
         const auto& ee = it->second.entries[size_t(z.idx)].ee;
         if (size_t(p.off) >= ee.size()) return 0;
-        const int raw = ee[size_t(p.off)];
-        return p.min < 0 && raw > 127 ? raw - 256 : raw;
+        return ed::easy_decode(p, ee[size_t(p.off)]);
     }
     void set_ranges(const std::vector<std::pair<Zone, Range>>& to, const juce::String& what) override
     {
@@ -834,7 +833,8 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
         auto p = std::make_shared<Param>();
         p->label = e.label;
         p->min = e.min;
-        p->max = e.max;
+        const bool a4 = model.nfx() == 3;              // (Effect 4..6 and the B channels: A5000 only, an A4000 refuses them)
+        p->max = a4 && (e.p4 == 21 || e.p4 == 23) ? 9 : a4 && e.p4 == 2 ? 16 : e.max;
         p->note = e.note != 0;
         p->show = ed::easy_show(e);
         p->neutral = e.min < -1 ? 0 : e.min;
@@ -923,14 +923,13 @@ struct EditorView::Impl : EditorHost, private juce::Timer, private juce::MouseLi
     {
         const juce::Colour c = page_colour(grp);
         std::set<juce::String> used;
-        if (grp == "In this program") {
-            const Pick pick = [&](const char* l) -> P { used.insert(l); for (const auto& e : ed::easy_params()) if (juce::String(l) == e.label) return easy_p(e, z, true); return nullptr; };
-            fill(module("Level and pitch", c), pick, {"Level offset", "Pan offset", "Coarse tune offset", "Fine tune offset", "Velocity sensitivity"}, c);
-            fill(module("Limits", c), pick, {"Key limit low", "Key limit high", "Velocity limit low", "Velocity limit high", "Key shift"}, c);
-            fill(module("Filter and envelope", c), pick, {"Cutoff offset", "Resonance offset", "AEG attack offset", "AEG decay offset", "AEG release offset"}, c);
-            fill(module("Voice", c), pick, {"MIDI channel", "Alternate group"}, c);
-            Module* rest = nullptr;
-            for (const auto& e : ed::easy_params()) if (!used.count(e.label)) { if (!rest) rest = module("More", c); rest->add(make_control(easy_p(e, z, true), c)); }
+        if (grp == "Easy Edit") {                      // the sampler's EASY EDIT pages, a module each
+            Module* m = nullptr;
+            juce::String at;
+            for (const auto& e : ed::easy_params()) {
+                if (at != e.page) { at = e.page; m = module(at, c); }
+                m->add(make_control(easy_p(e, z, true), c));
+            }
             return;
         }
         std::map<juce::String, P> ps;

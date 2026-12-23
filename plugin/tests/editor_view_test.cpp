@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <set>
 #include <thread>
 
 #include "EditorModel.h"
@@ -104,7 +105,8 @@ void made_up(EditorModel& m)
         for (const auto& x : ed::easy_params()) {
             const juce::String t = x.label;
             if (t.contains("high")) e.ee[size_t(x.off)] = 127;
-            if (t == "MIDI channel" || t == "Alternate group") e.ee[size_t(x.off)] = 0xFF;
+            if (x.min == -1) e.ee[size_t(x.off)] = 0xFF;   // as the sample
+            if (t == "MIDI control") e.ee[size_t(x.off)] = 1;
         }
         pg.entries.push_back(e);
         m.objects.push_back({16, names[i]});
@@ -197,6 +199,51 @@ void run_mouse(EditorView& view, EditorModel& m)
     ui([&] { view.undo(); view.undo(); });
 }
 
+// every EASY EDIT setting of the first zone changed on the page, and the program dumped again from the sampler
+void easy_edit(EditorView& view, EditorModel& m, const std::string& prog)
+{
+    std::vector<uint8_t> was;
+    int idx = -1;
+    ui([&] {
+        view.select_zones(0, 1);
+        view.show("Keymap", "Easy Edit");
+        idx = m.zones(prog)[0].idx;
+        was = m.programs[prog].entries[size_t(idx)].ee;
+    });
+    const auto want = [](const EasyParam& e) {
+        switch (e.p4) {
+        case 8: return 30; case 7: return 90; case 11: return 10; case 10: return 100;   // the limits
+        case 12: case 13: case 14: case 21: case 23: return 1;
+        case 25: return 0;
+        case 2: return 5; case 16: return 3;
+        default: return e.max / 2 * (e.p4 & 1 ? -1 : 1);
+        }
+    };
+    const auto again = [&] {                             // the block as the sampler has it
+        juce::Thread::sleep(3000);                       // (the changes still going out)
+        ui([&] { auto& ee = m.programs[prog].entries[size_t(idx)].ee; std::fill(ee.begin() + 21, ee.end(), uint8_t(0xAA)); m.select_program(prog); });
+        std::vector<uint8_t> ee;
+        wait(60000, [&] { ee = m.programs[prog].entries[size_t(idx)].ee; return ee.size() == 56 && ee[55] != 0xAA; });
+        ui([&] { view.select_zones(0, 1); });
+        return ee;
+    };
+    ui([&] { for (const auto& e : ed::easy_params()) view.set_shown(e.label, want(e)); });
+    auto now = again();
+    juce::StringArray wrong;
+    for (const auto& e : ed::easy_params()) if (ed::easy_decode(e, now[size_t(e.off)]) != want(e)) wrong.add(juce::String(e.label) + " " + juce::String(ed::easy_decode(e, now[size_t(e.off)])));
+    check(wrong.isEmpty(), "every Easy Edit setting arrived" + (wrong.isEmpty() ? juce::String() : " but " + wrong.joinIntoString(", ")));
+    std::set<int> mine;
+    for (const auto& e : ed::easy_params()) mine.insert(e.off);
+    juce::StringArray other;
+    for (int i = 0; i < 56; i++) if (!mine.count(i) && was.size() == 56 && now[size_t(i)] != was[size_t(i)]) other.add(juce::String(i));
+    check(other.isEmpty() && (now[35] & 0xC0) == (was[35] & 0xC0), "nothing else in the block changed " + other.joinIntoString(", "));
+    ui([&] { for (const auto& e : ed::easy_params()) if (e.min == -1) view.set_shown(e.label, -1); });
+    now = again();
+    bool smp = true;
+    for (const auto& e : ed::easy_params()) if (e.min == -1) smp = smp && ed::easy_decode(e, now[size_t(e.off)]) == -1;
+    check(smp, "set back to the sample's own");
+}
+
 void run_made_up()
 {
     std::printf("on a made-up memory\n");
@@ -223,6 +270,10 @@ void run_made_up()
             juce::StringArray twice = have;
             twice.removeDuplicates(false);
             check(twice.size() == have.size(), pg + ": no parameter twice");
+        } else if (pg == "Easy Edit") {
+            juce::StringArray want;
+            for (const auto& p : ed::easy_params()) want.add(p.label);
+            check(have.size() == want.size() && std::all_of(want.begin(), want.end(), [&](const auto& l) { return have.contains(l); }), "Easy Edit: a control for every setting, once");
         } else check(!have.isEmpty() || pg == "MIDI", pg + ": has controls");
     }
     juce::StringArray groups;
@@ -453,6 +504,7 @@ void run_live(const juce::File& dir, const juce::String& fw)
             int level = -1;
             for (const auto& q : ed::prog_params()) if (juce::String(q.label) == "Program level") { std::lock_guard<std::recursive_mutex> l(m.m); const auto& v = m.pparams[prog].v; const auto it = v.find(EditorModel::pkey({1, q.p2, q.p3, q.p4, 0, 0})); if (it != v.end()) level = it->second; }
             check(level == 77, "the program's level arrived (" + juce::String(level) + ")");
+            easy_edit(*view, m, prog);
             const auto t0 = juce::Time::getMillisecondCounter();
             check(wait(120000, [&] { for (const auto& [n, p] : m.programs) if (p.unread) return false; return true; }), "the other programs read in the background");
             std::printf("       (%.1f s more)\n", double(juce::Time::getMillisecondCounter() - t0) / 1000);

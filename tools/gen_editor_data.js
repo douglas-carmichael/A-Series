@@ -34,7 +34,7 @@ for (const p of D.SAMPLE) {
     v(p.both), v(p.bit), v(p.bits), v(p.sub), v(p.sub2)].join(", ") + "},\n";
 }
 out += "};\n";
-out += "static const EasyParam kEasy[] = {\n" + D.EASY.map((e) => "  {" + [e.p4, q(e.label), e.off, e.min, e.max, e.note ? 1 : 0].join(", ") + "},\n").join("") + "};\n";
+out += "static const EasyParam kEasy[] = {\n" + D.EASY.map((e) => "  {" + [e.p4, q(e.label), e.off, e.min, e.max, e.note ? 1 : 0, e.bit, q(e.page)].join(", ") + "},\n").join("") + "};\n";
 
 // program parameters: p2, p3, p4, label, min, max, tab, a5000 only, labels (index into kLabelSets or -1), fmt kind, pfunc
 const labelSets = [];

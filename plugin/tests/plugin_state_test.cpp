@@ -663,10 +663,11 @@ void test_missing_dir_corrupt_and_need_firmware(const juce::File& fw_dir, const 
 
     // 8. Concurrent RT audio + MIDI Note-On/Note-Off during live getStateInformation() & setStateInformation()
     //    at both n = 256 (48 kHz) and large DAW buffer n = 4096 (44.1 kHz, 93 ms block period).
-    for (int mode = 0; mode < 2; ++mode) {
+    //    and at n = 64 with next to no idle time between blocks, so that blocks start while a save has the machine (they wait).
+    for (int mode = 0; mode < 3; ++mode) {
         const double fs = mode == 0 ? 48000.0 : 44100.0;
-        const int bs = mode == 0 ? 256 : 4096;
-        const int sleep_ms = mode == 0 ? 4 : 40;
+        const int bs = mode == 0 ? 256 : mode == 1 ? 4096 : 64;
+        const int sleep_ms = mode == 0 ? 4 : mode == 1 ? 40 : 1;
         aseries::Processor live;
         configure_fast_settings(live, fw_dir, false, 0);
         check(wait_until([&] { return live.running(); }), "concurrent RT test instance boots");
@@ -696,8 +697,19 @@ void test_missing_dir_corrupt_and_need_firmware(const juce::File& fw_dir, const 
 
         check(wait_until([&] { return rt_blocks.load() >= 3; }), "RT audio thread runs live blocks (bs=" + std::to_string(bs) + ")");
         juce::MemoryBlock live_snap;
-        live.getStateInformation(live_snap);
+        live.reset_dropouts();
+        for (int i = 0; i < 12; ++i) {
+            live_snap.reset();
+            const int before = rt_blocks.load();
+            live.getStateInformation(live_snap);
+            check(wait_until([&] { return rt_blocks.load() >= before + 2; }), "RT audio thread runs on through a save (bs=" + std::to_string(bs) + ")");
+        }
         check(live_snap.getSize() > 0, "live getStateInformation succeeds under active RT audio + MIDI (bs=" + std::to_string(bs) + ")");
+        const auto drops = live.dropouts();
+        check(drops.busy == 0 && drops.restart == 0 && drops.loading == 0,
+              "saving under live audio silences no block (bs=" + std::to_string(bs) + "; busy " + std::to_string(drops.busy)
+                  + ", restart " + std::to_string(drops.restart) + ")");
+        check(drops.worst_percent > 0, "block times are measured (bs=" + std::to_string(bs) + ")");
         live.setStateInformation(live_snap.getData(), int(live_snap.getSize()));
         check(wait_until([&] { return live.running(); }), "live setStateInformation restores under active RT audio + MIDI (bs=" + std::to_string(bs) + ")");
         const int blocks_after = rt_blocks.load();

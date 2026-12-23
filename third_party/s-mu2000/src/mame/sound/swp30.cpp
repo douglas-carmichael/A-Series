@@ -4943,6 +4943,8 @@ void swp30_device::run_sample(s32 &left, s32 &right)
 			const int st = (m_a4000_meg_hold ? 1 : 0) | (m_a4000_clear_bits ? 2 : 0) | (m_a4000_meg_off ? 4 : 0) | (m_a4000_open == 0.0f ? 8 : 0) | (m_a4000_open == 1.0f ? 16 : 0);
 			if(st != last) { fprintf(stderr, "mute %s n=%llu (%.4f s) hold %d clear %d off %d open %.3f queued %zu\n", (const char *)"", (unsigned long long)n, n / 44100.0, st & 1, (st >> 1) & 1, (st >> 2) & 1, m_a4000_open, m_a4000_q.size()); last = st; }
 		}
+		if(mute && !m_a4000_meg_off && m_a4000_open == 1.0f)
+			m_a4000_mutes_begun++;
 		m_a4000_open = mute ? std::max(0.0f, m_a4000_open - 1.0f / A4000_FADE_OUT) : std::min(1.0f, m_a4000_open + 1.0f / A4000_FADE_IN);
 		s32 v[A4000_OUTS];
 		for(int c = 0; c != 4; c++)

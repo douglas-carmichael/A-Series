@@ -52,3 +52,7 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
 
 * `sh.h` / `sh2_jit.cpp`, "A4000 patch": `pc_hooked()`; the SH-2 JIT neither starts a block at an address the PC hook may act on nor
   runs into one, so the board's hooks (idle loop, console, floppy sleeps) work with the JIT on.
+* `src/compat/mamecompat.h` / `swp30.h`, "A4000 patch": `set_sample_ram_dirty_map(map)` has each write into the sample memory set a byte
+  for its 16 KiB page, so the board can keep a copy of the memory current and save the machine's state without stopping it for long.
+* `swp30.h` / `swp30.cpp`, "A4000 patch": `a4000_mutes_begun()` counts the output mutes begun by effect changes, for the plug-in's
+  dropout counts (not part of the state).

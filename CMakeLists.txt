@@ -18,6 +18,19 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Link-time optimisation for the emulator core and the programs built on it (the plug-in's own code has it from JUCE's flags):
+# the CPU, chip and board code call each other many times a sample, across source files.  Release builds; unset before plugin/
+option(ASERIES_CORE_LTO "Link-time optimisation of the emulator core (Release builds)" ON)
+if(ASERIES_CORE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT ASERIES_IPO_OK OUTPUT ASERIES_IPO_WHY LANGUAGES CXX)
+  if(ASERIES_IPO_OK)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+  else()
+    message(STATUS "No link-time optimisation of the emulator core: ${ASERIES_IPO_WHY}")
+  endif()
+endif()
+
 set(SMU third_party/s-mu2000/src)
 add_library(sh7043core STATIC
   ${SMU}/compat/compat.cpp
@@ -134,5 +147,6 @@ if(ASERIES_PLUGIN)
   set_target_properties(aseriessvg PROPERTIES C_STANDARD 11 CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
   target_compile_options(aseriessvg PRIVATE -w)
   set_target_properties(a4000board sh7043core swp30core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  unset(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)     # (its targets take juce_recommended_lto_flags)
   add_subdirectory(plugin)
 endif()

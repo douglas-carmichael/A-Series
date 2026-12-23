@@ -1416,6 +1416,61 @@ void test_synthetic_board(bool a5000)
     }
 }
 
+// capture_state() / pack_state(): the snapshot is of the moment of the capture, however long packing takes and whether or not the
+// sample memory's copy was brought up to date on the way.
+void test_capture_while_running(bool a5000)
+{
+    const char *label = a5000 ? "capture A5000" : "capture A4000";
+    a4000::Options opt;
+    opt.a5000 = a5000;
+    opt.sample_ram_mb = 8;
+    opt.console_to_stdout = false;
+    opt.idle_skip = false;
+    const size_t wave_ram_bytes = 12u << 20;
+    const auto mapp = make_synthetic_app(false, a5000, wave_ram_bytes);
+    const auto sapp = make_synthetic_app(true, a5000, wave_ram_bytes);
+    const std::vector<uint8_t> disk(1474560, 0x42);
+    auto make_board = [&]() {
+        auto b = std::make_unique<a4000::Board>(opt);
+        check(b->load_app(mapp), label, "load_app");
+        if (a5000) check(b->load_slave(sapp), label, "load_slave");
+        b->reset();
+        b->insert_disk(disk, false);
+        return b;
+    };
+
+    auto ref = make_board(), split = make_board();
+    check(split->sync_wave_copy(~size_t(0)) == 0, label, "nothing to copy before anything is written");
+    ref->run_cycles(opt.cpu_hz / 50);
+    split->run_cycles(opt.cpu_hz / 50);                       // (the app uploads a sine wave through the chip's port)
+    check(split->sync_wave_copy(~size_t(0)) == 1, label, "the uploaded samples' page is marked and copied");
+    check(split->sync_wave_copy(~size_t(0)) == 0, label, "a copied page is not copied again");
+
+    std::vector<uint8_t> expect, got;
+    check(ref->save_state(expect), label, "save_state ok");
+    a4000::StateCapture cap;
+    cap.prepare(a5000);
+    check(split->capture_state(cap), label, "capture_state ok");
+    check(split->sync_wave_copy(~size_t(0)) == 0, label, "the copy is left alone while a capture is outstanding");
+    split->run_cycles(opt.cpu_hz / 50);                       // the machine goes on before the capture is packed
+    split->write8(0x01000200u, 0x5A);
+    check(a4000::Board::pack_state(cap, got), label, "pack_state ok");
+    check(got == expect, label, "pack_state after running on == save_state at the moment of the capture");
+    check(!a4000::Board::pack_state(cap, got), label, "a capture packs once");
+
+    // the capture object and the copy are reusable
+    ref->run_cycles(opt.cpu_hz / 50);
+    ref->write8(0x01000200u, 0x5A);
+    check(ref->save_state(expect) && split->save_state(got) && got == expect, label, "a later save matches too");
+
+    // after load_state() the copy is of the loaded memory
+    auto loaded = make_board();
+    std::string err;
+    check(loaded->load_state(expect.data(), expect.size(), &err), label, "load_state ok");
+    check(loaded->sync_wave_copy(~size_t(0)) == 0, label, "load_state leaves the copy current");
+    check(loaded->save_state(got) && got == expect, label, "save after load is byte-identical (sample memory from the copy)");
+}
+
 void test_header_and_corruption_rejection()
 {
     a4000::Options opt;
@@ -1955,6 +2010,8 @@ int main(int argc, char **argv)
     test_subnormal_decay();
     test_synthetic_board(false);
     test_synthetic_board(true);
+    test_capture_while_running(false);
+    test_capture_while_running(true);
     test_header_and_corruption_rejection();
 
     if (g_fails) {

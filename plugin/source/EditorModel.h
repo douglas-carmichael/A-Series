@@ -30,7 +30,8 @@ class Processor;
 
 // ---- the tables (EditorData.inc, generated from the page's editor) ----
 struct SampleParam { int p2; const char* label; int off, size, sgn, min, max; const char* group; int note, both, bit, bits, sub, sub2; };
-struct EasyParam { int p4; const char* label; int off, min, max, note; };
+// bit >= 0: two bits of the byte at off (the value, then "as the sample"); page: the sampler's EASY EDIT page it is on
+struct EasyParam { int p4; const char* label; int off, min, max, note, bit; const char* page; };
 struct LabelSet { const char* const* v; int n; };
 struct ProgParam { int p2, p3, p4; const char* label; int min, max; const char* tab; int a5000, labels; const char* fmt; int pfunc; };
 struct FxCommon { int p4; const char* label; int min, max, labels; const char* fmt; };
@@ -54,9 +55,13 @@ struct Show {
     std::function<juce::String(int)> text;             // empty: the number
     const char* const* labels = nullptr;
     int nlabels = 0;
+    bool list = false;                                 // text() names a short list: a drop-down, not a knob
 };
 Show sample_show(const SampleParam& p);
 Show easy_show(const EasyParam& p);
+// an easy edit setting in its byte of the block, and that byte with the setting changed (-1: as the sample)
+int easy_decode(const EasyParam& p, uint8_t byte);
+uint8_t easy_encode(const EasyParam& p, uint8_t byte, int v);
 Show prog_show(const ProgParam& p, const std::vector<int>& fx_types);
 Show fx_common_show(const FxCommon& p);
 Show fx_show(const char* name, int min, int max);

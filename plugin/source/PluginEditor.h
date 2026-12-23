@@ -81,7 +81,7 @@ private:
     juce::ComboBox theme_box;
     juce::TextButton theme_reload{"Reload"}, theme_copy{"Copy to folder"}, theme_dir_choose{"Choose..."}, theme_dir_clear{"Clear"};
     juce::Label theme_label, theme_dir_label, theme_dir_path;
-    Heading h_displays{"Displays"}, h_theme{"Editor theme"}, h_machine{"Machine"}, h_floppy{"Floppy Manager"}, h_options{"Options"}, h_folders{"Folders and disks"};
+    Heading h_displays{"Displays"}, h_theme{"Editor theme"}, h_machine{"Machine"}, h_floppy{"Floppy Manager"}, h_options{"Options"}, h_dropouts{"Dropouts"}, h_folders{"Folders and disks"};
     LookRow lcd_look, fb_look;
     juce::Label machine_label{{}, "Select A4004 / A5005"}, simm_label{{}, "Sample memory"},
         state_thresh_label{{}, "Save state to disk"}, project_dir_label{{}, "Project directory"}, project_dir_path,
@@ -99,6 +99,8 @@ private:
     juce::Label multi_label{{}, "Multiple Audio Out"};
     juce::ComboBox multi;
     juce::Label multi_note;
+    juce::Label drop_seen, drop_meant;                 // Processor::dropouts(): the unwanted and the intended
+    juce::TextButton drop_reset{"Reset counts"};
     juce::TextButton apply{"Apply folders and restart"}, reset{"Reset Emulator"};
     juce::HyperlinkButton home;                        // "A-Series on GitHub" and the version line under it, as RS7007's menu
     juce::Label version;
