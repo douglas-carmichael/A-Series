@@ -40,7 +40,7 @@ else()
   FetchContent_MakeAvailable(juce)
 endif()
 
-set(ASERIES_VERSION 0.7.10)                         # (a release tag v0.7.9 sets it: .github/workflows/plugins.yml)
+set(ASERIES_VERSION 0.7.11)                         # (a release tag v0.7.9 sets it: .github/workflows/plugins.yml)
 set(ASERIES_HOMEPAGE "https://github.com/sneak-thief/A-Series" CACHE STRING "the page Settings links to (A-Series on GitHub)")
 
 # -DASERIES_EFFECT=ON: the same plug-in listed as an audio EFFECT (a music effect for AU, "Fx" for VST3, audio-effect for CLAP) under the

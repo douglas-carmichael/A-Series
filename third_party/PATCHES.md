@@ -56,3 +56,8 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
   for its 16 KiB page, so the board can keep a copy of the memory current and save the machine's state without stopping it for long.
 * `swp30.h` / `swp30.cpp`, "A4000 patch": `a4000_mutes_begun()` counts the output mutes begun by effect changes, for the plug-in's
   dropout counts (not part of the state).
+* `swp30.h` / `swp30.cpp` / `swp30_jit.cpp`, "A4000 patch": compiled effects (MEG) programs are kept in a cache of 48, so a program
+  heard before (an effect changed back, a silent region waking up) runs compiled from the first sample; a new program is compiled on
+  a thread of its own while the interpreter goes on (16 samples after the last write; `SMU2000_MEG_ASYNC=0` compiles on the
+  chip's thread as before, after 64).  The compiler reads a copy of the program, never the running chip's values.
+  `meg_jit_changed()` replaces `meg_jit_invalidate()`; the op table's padding is cleared so that tables compare byte for byte.

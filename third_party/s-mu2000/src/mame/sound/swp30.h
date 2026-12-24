@@ -662,8 +662,10 @@ private:
 public:
 	static u64 meg_jit_selftest();
 private:
+	void meg_jit_changed();          // A4000 patch: compiled programs are cached and compiled on a thread of their own
 	void meg_jit_rebuild();
-	void meg_jit_invalidate();
+	static bool meg_jit_async();
+	static u32 meg_jit_delay();
 	bool meg_jit_run();
 	std::unique_ptr<meg_jit, void (*)(meg_jit *)> m_jit{nullptr, &meg_jit_delete};
 	// S-MU2000: MEG の定数の値が変わるたびに 1 増える（JIT の定数を焼き込んだ版を捨てる印）。

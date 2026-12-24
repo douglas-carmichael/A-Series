@@ -585,6 +585,15 @@ Release builds optimise the emulator core at link time too (`-DASERIES_CORE_LTO=
 made the emulation about 17 % faster on the A4000 and more on the A5000 (clang 18, Linux x86); with the sampler idle, no
 measurable difference.
 
+The sound chip's code (voices, filters, mixer) is also built with profile-guided optimisation when the compiler is clang: at
+configure time `tools/pgo_train.cpp` is built for the build machine and run, playing made-up voices and effects on the chip
+(no firmware and no samples), and `swp30core` is compiled with what it counted (`cmake/pgo.cmake`; `-DASERIES_PGO=OFF` turns it
+off).  It needs clang's profiling runtime and `llvm-profdata` (Ubuntu: `libclang-rt-dev`, `llvm`); without them CMake warns and
+builds without it.  The gain is small: about 5 % on the sound chip with many voices (clang 18, Linux x86).
+
+**Effect changes:** compiled effects programs are cached, and new ones are compiled on a separate thread, so the audio
+thread neither compiles nor, for an effect it has run before, interprets.
+
 The plug-ins land in `<build>/plugin/ASeries_artefacts/Release/`.
 
 **Pushing to GitHub:** `bash scripts/prepare_github.sh -r <repository URL>` checks that nothing that doesn't belong is in the folder,

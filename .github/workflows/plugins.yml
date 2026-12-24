@@ -35,7 +35,7 @@ jobs:
       # juce_graphics: that needs the X11 and font headers even though the plug-ins are for Windows
       - name: Install clang, lld, MinGW-w64 (and the Linux headers for juceaide)
         run: >
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang lld llvm mingw-w64
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang lld llvm libclang-rt-dev mingw-w64
           libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libfreetype-dev libfontconfig1-dev
       - name: Configure (JUCE 7.0.12 and clap-juce-extensions are fetched)
         run: >
@@ -131,7 +131,7 @@ jobs:
           grep '^set(ASERIES_VERSION' plugin/CMakeLists.txt
       - name: Install clang, LLVM's linker tools and the libraries
         run: >
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang llvm lld
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang llvm lld libclang-rt-dev
           libasound2-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libfreetype-dev
           libfontconfig1-dev
       - name: Configure (JUCE 7.0.12 and clap-juce-extensions are fetched)
