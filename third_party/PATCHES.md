@@ -49,3 +49,15 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
 * `src/mame/cpu/sh.cpp`, `sh2.cpp`, `sh_adc.cpp`, `sh_cmt.cpp`, `sh_mtu.cpp`, `sh_sci.cpp`: zero-initializes `m_sh2_state_storage`
   padding, flushes the SH-2 JIT on load, computes CMT counter catch-up in O(1), serializes `sh_sci_device::m_speed` for
   `version >= 18`, and validates CPU/IRQ/ADC/MTU/SCI state and active event-timestamp lag invariants on load.
+
+* `sh.h` / `sh2_jit.cpp`, "A4000 patch": `pc_hooked()`; the SH-2 JIT neither starts a block at an address the PC hook may act on nor
+  runs into one, so the board's hooks (idle loop, console, floppy sleeps) work with the JIT on.
+* `src/compat/mamecompat.h` / `swp30.h`, "A4000 patch": `set_sample_ram_dirty_map(map)` has each write into the sample memory set a byte
+  for its 16 KiB page, so the board can keep a copy of the memory current and save the machine's state without stopping it for long.
+* `swp30.h` / `swp30.cpp`, "A4000 patch": `a4000_mutes_begun()` counts the output mutes begun by effect changes, for the plug-in's
+  dropout counts (not part of the state).
+* `swp30.h` / `swp30.cpp` / `swp30_jit.cpp`, "A4000 patch": compiled effects (MEG) programs are kept in a cache of 48, so a program
+  heard before (an effect changed back, a silent region waking up) runs compiled from the first sample; a new program is compiled on
+  a thread of its own while the interpreter goes on (16 samples after the last write; `SMU2000_MEG_ASYNC=0` compiles on the
+  chip's thread as before, after 64).  The compiler reads a copy of the program, never the running chip's values.
+  `meg_jit_changed()` replaces `meg_jit_invalidate()`; the op table's padding is cleared so that tables compare byte for byte.

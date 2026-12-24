@@ -2769,8 +2769,7 @@ void swp30_device::revram_enable_w(u16 data)
 	m_revram_enable = data;
 	// S-MU2000: 無効な区画への出し入れは訳すときに省いてあるので、変わったら訳し直す。
 	// プログラムが変わったときと同じで、書き込みが落ち着くまでは解釈実行で回す
-	meg_jit_invalidate();
-	m_meg_jit_wait = 1;
+	meg_jit_changed();
 }
 
 void swp30_device::revram_clear_w(u16 data)
@@ -4414,7 +4413,7 @@ void swp30_device::meg_state::build_ops(op *ops) const
 	for(u32 pc = 0; pc != 0x180; pc++) {
 		const decoded &d = m_decoded[pc];
 		op &o = ops[pc];
-		o = op{};
+		std::memset(&o, 0, sizeof(o));   // A4000 patch: padding too: the compiled-program cache compares tables byte for byte
 		o.alu       = d.mmode != 0 || d.shift || d.clamp || d.rop;   // mmode 0 でも加算器・シフト・飽和はかかる（upstream 21・30）
 		o.mmode     = d.mmode;
 		o.m1_from_t = d.m1t == 1 ? 1 : d.m1t == 2 ? 2 : 0;   // 2 は印で t と定数を選ぶ
@@ -4726,7 +4725,7 @@ void swp30_device::meg_ops_rebuild()
 			const u8 n = u8(o.dm && (o.dm_src == 5 || (o.dm_src == 6 && !o.no_noise)))
 				+ u8(o.dr && !o.dr_from_r && !o.no_noise);
 			const u8 region = o.region;
-			o = meg_state::op{};
+			std::memset(&o, 0, sizeof(o));   // A4000 patch: padding too (see build_ops)
 			o.region = region;
 			o.rand_n = n;
 		}
@@ -4784,8 +4783,7 @@ void swp30_device::meg_skip_before()
 	meg_ops_rebuild();
 	// 訳し直すまでは解釈実行（命令表と同じ結果）。書き込みが落ち着くまで待つのはプログラムを
 	// 替えたときと同じ
-	meg_jit_invalidate();
-	m_meg_jit_wait = 1;
+	meg_jit_changed();
 }
 
 void swp30_device::meg_skip_after()
@@ -4821,8 +4819,7 @@ void swp30_device::meg_skip_after()
 	if(m_meg_skip_debug)
 		std::fprintf(stderr, "meg-skip %p quiet %02x -> %02x at %u\n", (void *)this, add, m_meg_skip_mask, m_meg->m_sample_counter);
 	meg_ops_rebuild();
-	meg_jit_invalidate();
-	m_meg_jit_wait = 1;
+	meg_jit_changed();
 }
 
 // S-MU2000: execute_run() を run_sample() に置き換えた。
@@ -4875,9 +4872,8 @@ void swp30_device::run_sample(s32 &left, s32 &right)
 		// S-MU2000: JIT はすぐには作り直さない。firmware はエフェクトを組むとき、プログラムと番地を
 		// 何百サンプルにもわたって少しずつ書くので、毎サンプル訳し直すと訳すほうが重くなる。
 		// 書き込みが 64 サンプル止まるまでは解釈実行で回す（JIT とビット単位で同じ）
-		meg_jit_invalidate();
-		m_meg_jit_wait = 1;
-	} else if(m_meg_jit_wait && ++m_meg_jit_wait > 64) {
+		meg_jit_changed();
+	} else if(m_meg_jit_wait && ++m_meg_jit_wait > meg_jit_delay()) {
 		m_meg_jit_wait = 0;
 		meg_jit_rebuild();
 	}
@@ -4943,6 +4939,8 @@ void swp30_device::run_sample(s32 &left, s32 &right)
 			const int st = (m_a4000_meg_hold ? 1 : 0) | (m_a4000_clear_bits ? 2 : 0) | (m_a4000_meg_off ? 4 : 0) | (m_a4000_open == 0.0f ? 8 : 0) | (m_a4000_open == 1.0f ? 16 : 0);
 			if(st != last) { fprintf(stderr, "mute %s n=%llu (%.4f s) hold %d clear %d off %d open %.3f queued %zu\n", (const char *)"", (unsigned long long)n, n / 44100.0, st & 1, (st >> 1) & 1, (st >> 2) & 1, m_a4000_open, m_a4000_q.size()); last = st; }
 		}
+		if(mute && !m_a4000_meg_off && m_a4000_open == 1.0f)
+			m_a4000_mutes_begun++;
 		m_a4000_open = mute ? std::max(0.0f, m_a4000_open - 1.0f / A4000_FADE_OUT) : std::min(1.0f, m_a4000_open + 1.0f / A4000_FADE_IN);
 		s32 v[A4000_OUTS];
 		for(int c = 0; c != 4; c++)

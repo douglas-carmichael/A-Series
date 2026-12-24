@@ -149,12 +149,22 @@
       P(83, "Control " + (c + 1) + " range", 191 + 4 * c, "SC", -63, 63, "Controls", { sub: c, sub2: 3 }));
   }
   // a program's settings for one assigned sample (bank): offsets in the 56-byte easy edit block, P4 numbers
+  // In the order of the sampler's EASY EDIT pages: [p4, label, offset, min, max, note, page, bit].  bit >= 0: a setting that shares
+  // byte 35 with others, two bits from `bit` (the value, then "as the sample"; -1 = as the sample)
   const EASY = [
-    [3, "Level offset", 22, -127, 127], [4, "Pan offset", 24, -127, 127], [6, "Coarse tune offset", 28, -127, 127], [5, "Fine tune offset", 26, -127, 127],
-    [8, "Key limit low", 31, 0, 127, 1], [7, "Key limit high", 30, 0, 127, 1], [9, "Key shift", 32, -127, 127], [11, "Velocity limit low", 34, 0, 127], [10, "Velocity limit high", 33, 0, 127],
-    [32, "Velocity sensitivity", 23, -127, 127], [17, "AEG attack offset", 37, -127, 127], [27, "AEG decay offset", 38, -127, 127], [18, "AEG release offset", 39, -127, 127],
-    [19, "Cutoff offset", 41, -127, 127], [20, "Resonance offset", 43, -31, 31], [2, "MIDI channel", 21, -1, 32], [16, "Alternate group", 36, -1, 16],
-  ].map(([p4, label, off, min, max, note]) => ({ p4, label, off, min, max, note }));
+    [3, "Level offset", 22, -127, 127, 0, "Mix"], [4, "Pan offset", 24, -127, 127, 0, "Mix"], [13, "Poly/Mono", 35, -1, 1, 0, "Mix", 2],
+    [21, "Output 1", 29, -1, 12, 0, "Output"], [22, "Level 1 offset", 47, -127, 127, 0, "Output"],
+    [23, "Output 2", 40, -1, 12, 0, "Out & Gain"], [24, "Level 2 offset", 50, -127, 127, 0, "Out & Gain"], [28, "Filter gain offset", 42, -63, 63, 0, "Out & Gain"],
+    [19, "Cutoff offset", 41, -127, 127, 0, "Filter"], [29, "Distance offset", 44, -127, 127, 0, "Filter"], [20, "Resonance offset", 43, -31, 31, 0, "Filter"],
+    [6, "Coarse tune offset", 28, -127, 127, 0, "Pitch"], [5, "Fine tune offset", 26, -127, 127, 0, "Pitch"], [12, "Portamento", 35, -1, 1, 0, "Pitch", 0],
+    [17, "AEG attack offset", 37, -127, 127, 0, "Amp EG"], [27, "AEG decay offset", 38, -127, 127, 0, "Amp EG"], [18, "AEG release offset", 39, -127, 127, 0, "Amp EG"],
+    [9, "Key shift", 32, -127, 127, 0, "Key"], [8, "Key limit low", 31, 0, 127, 1, "Key"], [7, "Key limit high", 30, 0, 127, 1, "Key"],
+    [32, "Velocity sensitivity", 23, -127, 127, 0, "Velocity"], [11, "Velocity limit low", 34, 0, 127, 0, "Velocity"], [10, "Velocity limit high", 33, 0, 127, 0, "Velocity"],
+    [14, "Key x-fade", 35, -1, 1, 0, "X-fade", 4], [30, "Vel low x-fade", 27, -127, 127, 0, "X-fade"], [31, "Vel high x-fade", 25, -127, 127, 0, "X-fade"],
+    [16, "Alternate group", 36, -1, 16, 0, "Control"], [25, "MIDI control", 51, 0, 1, 0, "Control"], [2, "MIDI channel", 21, -1, 32, 0, "Control"],
+  ].map(([p4, label, off, min, max, note, page, bit = -1]) => ({ p4, label, off, min, max, note, page, bit }));
+  const easyValue = (e, ee) => (e.bit >= 0 ? ((ee[e.off] >> e.bit) & 2 ? -1 : (ee[e.off] >> e.bit) & 1) : e.min < 0 && ee[e.off] > 127 ? ee[e.off] - 256 : ee[e.off]);
+  const easyByte = (e, old, v) => (e.bit >= 0 ? (old & ~(3 << e.bit) & 255) | ((v < 0 ? 3 : v & 1) << e.bit) : v & 255);
 
   // effect types (internal number = SysEx value), their names and parameters in the sampler's own order [name, min, max], and
   // the order the sampler lists them in (FINDINGS 23); value tables for showing values
@@ -189,7 +199,8 @@
     9: { fmt: signed }, 8: { fmt: signed }, 45: { fmt: signed },
   };
   const CFMT = [{ fmt: ccName }, { labels: SFUNC }, { labels: CTYPE }, { fmt: signed }];   // sample controls: device, function, type, range
-  const EFMT = { 2: { fmt: (v) => (v === -1 ? "=Smp" : chName(v)) }, 16: { fmt: (v) => (v === -1 ? "=Smp" : v ? String(v) : "off") }, 4: { fmt: signed } };
+  const orSmp = (names) => ({ fmt: (v) => (v === -1 ? "=Smp" : names[v] || String(v)) });
+  const EFMT = { 12: orSmp(["off", "=Pgm"]), 13: orSmp(["Poly", "Mono"]), 14: orSmp(["off", "on"]), 21: orSmp(OUT1), 23: orSmp(OUT2), 2: { fmt: (v) => (v === -1 ? "=Smp" : chName(v)) }, 16: { fmt: (v) => (v === -1 ? "=Smp" : v ? String(v) : "off") }, 4: { fmt: signed } };
 
   // ---- effects: the value of a parameter as the sampler shows it, from its name and range ----
   function fxFmt(name, min, max) {
@@ -396,7 +407,7 @@
   }
   async function setEasy(progNo, idx, e, v) {
     const entry = S.programs.get(progNo).entries[idx];
-    entry.ee[e.off] = v & 255;
+    entry.ee[e.off] = easyByte(e, entry.ee[e.off], v);
     await job(async () => { midi([...objSelect(progNo, 20), ...objEdit([2, Math.floor(idx / 100), idx % 100, e.p4, 0], v & 255, 1)]); await sleep(30); });
   }
   // ---- program-wide settings and effects: read with parameter requests (a batch at a time), changed with object edits (P1 = 1) ----
@@ -695,7 +706,7 @@
     if (host && host.parentElement === document.body) host.after(root); else document.body.appendChild(root);
     const $ = (id) => root.querySelector("#" + id);
     let tab = "Mapping";
-    const GROUPS = ["Mapping", "Pitch", "Filter", "Amplitude", "LFO", "Wave", "Output", "Controls", "In this program"];
+    const GROUPS = ["Mapping", "Pitch", "Filter", "Amplitude", "LFO", "Wave", "Output", "Controls", "Easy Edit"];
     const PTABS = ["Program", "Effects", "Program LFO", "Program controls", "AD input", "MIDI"];
 
     function status(t, busyNow) { const s = $("edStatus"); s.textContent = t; s.classList.toggle("busy", !!busyNow); }
@@ -888,11 +899,13 @@
       if (PTABS.includes(tab)) { renderProgParams(el); return; }
       const z = currentZone();
       if (!z) { el.innerHTML = '<div class="empty">Select a sample on the map to edit it.</div>'; return; }
-      if (tab === "In this program") {
+      if (tab === "Easy Edit") {
         const e = S.programs.get(S.prog).entries[z.idx];
+        let page = "";
         EASY.forEach((p) => {
-          const v = p.min < 0 ? s8(e.ee[p.off]) : e.ee[p.off];
-          el.appendChild(control(p.label, v, p.min, p.max, p.note, (nv) => setEasy(S.prog, z.idx, p, nv).then(() => { renderMap(); renderZone(); }), "", EFMT[p.p4]));
+          if (p.page !== page) { page = p.page; const h = document.createElement("div"); h.className = "pnote"; h.textContent = page; el.appendChild(h); }
+          const max = nfx() === 3 && (p.p4 === 21 || p.p4 === 23) ? 9 : nfx() === 3 && p.p4 === 2 ? 16 : p.max;   // (Effect 4..6, B channels: A5000 only)
+          el.appendChild(control(p.label, easyValue(p, e.ee), p.min, max, p.note, (nv) => setEasy(S.prog, z.idx, p, nv).then(() => { renderMap(); renderZone(); }), "", EFMT[p.p4]));
         });
         return;
       }

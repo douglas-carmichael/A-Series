@@ -15,6 +15,7 @@
 #include <clap-juce-extensions/clap-juce-extensions.h>
 #endif
 
+#include "ThemeChoice.h"
 #include "LcdLook.h"
 
 #include <array>
@@ -139,6 +140,18 @@ public:
     bool recover_missing_state();
     StateStatus state_status() const;
     uint64_t engine_gen() const { return gen_.load(); }
+
+    // ---- dropouts, as far as the plug-in can see them (Settings); real-time blocks only ----
+    struct Dropouts {
+        uint32_t late = 0;          // blocks that took longer to make than they take to play
+        uint32_t busy = 0;          // blocks left silent because something else held the machine
+        uint32_t loading = 0;       // blocks silent on purpose: a disk (or the editor) running ahead
+        uint32_t restart = 0;       // blocks silent on purpose: faded out for a restart or a restore
+        uint32_t effects = 0;       // times an effect change muted the outputs, as the unit does
+        int worst_percent = 0;      // the longest block, in % of the time it plays for
+    };
+    Dropouts dropouts() const;
+    void reset_dropouts();
     uint32_t ui_state_seq() const { return ui_state_seq_.load(); }
     void push(const PanelEvent& e);
     std::vector<PanelEvent> take_events();
@@ -227,6 +240,7 @@ public:
     std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1280}, ed_h{820}, ed_size{100};
     std::atomic<int> ed_split{46};                     // the editor: how much of its height the map has (%)
     std::atomic<int> set_size{0};                      // Settings' window: its Size in % (0: as the panel, the first time)
+    juce::File theme_folder() const;                   // the user's editor themes (ThemeChoice.h)
 
 private:
     void note_seen(int key, bool on);
@@ -290,6 +304,21 @@ private:
     bool fast_now(Engine& e);                           // run ahead now? (thread running the machine)
 
     static constexpr int kDacChannels = 12;
+    // Saving the project while audio runs: the save takes the machine between two blocks, for the time it needs to copy it
+    // (Board::capture_state); a block that starts meanwhile waits for it instead of going silent.
+    struct SaveHold {
+        Processor& proc;
+        explicit SaveHold(Processor& p);
+        ~SaveHold();
+        SaveHold(const SaveHold&) = delete;
+        SaveHold& operator=(const SaveHold&) = delete;
+    };
+    std::mutex save_m_;                                 // one save at a time (a board keeps one copy of its sample memory)
+    std::atomic<uint32_t> save_seq_{0};                 // odd while a save has the machine
+    std::atomic<uint32_t> blocks_done_{0};              // processBlock returns (a save starts after one)
+    std::atomic<uint32_t> drop_late_{0}, drop_busy_{0}, drop_loading_{0}, drop_restart_{0}, drop_effects_{0};
+    std::atomic<int> drop_worst_{0};
+
     // the audio thread's own: 12-channel 15 ms C2 Quintic fader & wait-free MIDI ring while eng_m_ is contended
     AudioFader<kDacChannels> fader_;
     RtMidiRing rt_midi_ring_;

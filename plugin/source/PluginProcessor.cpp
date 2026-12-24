@@ -233,6 +233,8 @@ void Processor::load_settings()
     ed_h = pf.getIntValue("ui_ed_h", 820);
     ed_size = pf.getIntValue("ui_ed_size", 100);
     set_size = pf.getIntValue("ui_set_size", 0);
+    // (0.7.8 had only light and dark)
+    theme_choice::set(pf.getValue("editor_theme", pf.getBoolValue("ui_dark", false) ? "Bauhaus Dark" : "Bauhaus Light"), pf.getValue("theme_folder"));
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
@@ -251,7 +253,15 @@ void Processor::remember_layout()
     pf.setValue("ui_ed_h", ed_h.load());
     pf.setValue("ui_ed_size", ed_size.load());
     pf.setValue("ui_set_size", set_size.load());
+    pf.setValue("editor_theme", theme_choice::name());
+    pf.setValue("theme_folder", theme_choice::folder());
     pf.saveIfNeeded();
+}
+
+juce::File Processor::theme_folder() const
+{
+    const juce::String f = theme_choice::folder();
+    return juce::File::isAbsolutePath(f) ? juce::File(f) : settings_dir().getChildFile("Themes");
 }
 
 void Processor::remember_look()
@@ -599,6 +609,39 @@ Processor::RtFadeGuard::~RtFadeGuard()
     if (armed) proc.rt_fade_refs_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+Processor::SaveHold::SaveHold(Processor& p) : proc(p)
+{
+    // Wait for the end of an audio block: the copy then runs in the time the audio thread would be idle anyway
+    const int64_t last_au = proc.last_block_ms_.load(std::memory_order_relaxed);
+    if (!proc.non_rt_.load(std::memory_order_acquire) && last_au > 0 && (now_ms() - last_au) < proc.active_window_ms()) {
+        const uint32_t done = proc.blocks_done_.load(std::memory_order_acquire);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(proc.fade_wait_ms());
+        while (proc.blocks_done_.load(std::memory_order_acquire) == done && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();   // (a sleep can last 15 ms on Windows: longer than a block)
+    }
+    proc.save_seq_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+Processor::SaveHold::~SaveHold() { proc.save_seq_.fetch_add(1, std::memory_order_acq_rel); }
+
+Processor::Dropouts Processor::dropouts() const
+{
+    Dropouts d;
+    d.late = drop_late_.load(std::memory_order_relaxed);
+    d.busy = drop_busy_.load(std::memory_order_relaxed);
+    d.loading = drop_loading_.load(std::memory_order_relaxed);
+    d.restart = drop_restart_.load(std::memory_order_relaxed);
+    d.effects = drop_effects_.load(std::memory_order_relaxed);
+    d.worst_percent = drop_worst_.load(std::memory_order_relaxed);
+    return d;
+}
+
+void Processor::reset_dropouts()
+{
+    for (auto* a : {&drop_late_, &drop_busy_, &drop_loading_, &drop_restart_, &drop_effects_}) a->store(0, std::memory_order_relaxed);
+    drop_worst_.store(0, std::memory_order_relaxed);
+}
+
 void Processor::stop_engine(bool fade_live_audio)
 {
     boot_abort_ = true;
@@ -757,6 +800,7 @@ void Processor::boot_main(Settings s, uint64_t gen)
     o.eeprom_path = settings_dir().getChildFile(o.a5000 ? "a5000_settings.eep" : "a4000_settings.eep").getFullPathName().toStdString();
     o.sample_ram_mb = unsigned(normalize_simm_mb(s.simm));
     o.fast_floppy = true;
+    o.jit = true;                                      // the SH-2s translated to machine code (the interpreter where that is not allowed, as on iOS)
     e->a5000 = o.a5000;
     e->simm = int(o.sample_ram_mb);
     e->gen = gen;
@@ -1112,6 +1156,7 @@ void Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::Mid
     fader_.enter_bypass();
     bypass_flush_ = true;
     rt_audio_quiet_.store(true, std::memory_order_release);
+    blocks_done_.fetch_add(1, std::memory_order_release);
 }
 
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -1124,6 +1169,23 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     const double hr = host_rate_.load(std::memory_order_relaxed);
     const bool non_rt = isNonRealtime();
     non_rt_.store(non_rt, std::memory_order_release);
+
+    // At every return: how long the block took (Settings' dropout counts), and a waiting save may start
+    struct BlockEnd {
+        Processor& p;
+        std::chrono::steady_clock::time_point t0;
+        double seconds;          // what the block plays for (a host's splinters of a few samples count as 32)
+        bool timed;
+        ~BlockEnd()
+        {
+            p.blocks_done_.fetch_add(1, std::memory_order_release);
+            if (!timed || p.status_.load(std::memory_order_relaxed) != Status::Running) return;
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (took > seconds) p.drop_late_.fetch_add(1, std::memory_order_relaxed);
+            const int pct = int(std::min(9999.0, 100.0 * took / seconds));
+            if (pct > p.drop_worst_.load(std::memory_order_relaxed)) p.drop_worst_.store(pct, std::memory_order_relaxed);
+        }
+    } block_end{*this, std::chrono::steady_clock::now(), std::max(n, 32) / std::max(1.0, hr), !non_rt};
 
     auto aux_dst = [&](int c) -> float* {
         const int bus = 1 + c / 2;
@@ -1159,11 +1221,23 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         last_block_ms_ = now_ms();
     }
 
+    const uint32_t save_before = save_seq_.load(std::memory_order_acquire);
     std::unique_lock<std::mutex> lock = non_rt
         ? std::unique_lock<std::mutex>(eng_m_)
         : std::unique_lock<std::mutex>(eng_m_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        // a state save is copying the machine (a few milliseconds): waiting beats a silent block
+        const uint32_t save_now = save_seq_.load(std::memory_order_acquire);
+        if ((save_now & 1u) || save_now != save_before) lock.lock();
+    }
     if (!lock.owns_lock() || !eng_) {
-        if (!lock.owns_lock() && status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
+        if (!lock.owns_lock() && status_.load(std::memory_order_relaxed) == Status::Running) {
+            stash_midi();
+            // (the keeper holds the machine while a disk runs ahead, stop_engine as it takes it away: those are meant)
+            (loading_.load(std::memory_order_relaxed)              ? drop_loading_
+             : rt_fade_refs_.load(std::memory_order_relaxed) > 0 ? drop_restart_
+                                                                  : drop_busy_).fetch_add(1, std::memory_order_relaxed);
+        }
         buffer.clear();
         midi.clear();
         bind_out_ch();
@@ -1172,10 +1246,13 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         return;
     }
 
-    // Graceful fade handshake: fade out real running audio over 15 ms to exact 0.0f before getStateInformation/stop_engine locks eng_m_.
+    // Graceful fade handshake: fade out real running audio over 15 ms to exact 0.0f before stop_engine locks eng_m_.
     const bool fade_req = !non_rt && rt_fade_refs_.load(std::memory_order_acquire) > 0;
     if (fade_req && fader_.is_quiet_for_pause(hr)) {
-        if (status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
+        if (status_.load(std::memory_order_relaxed) == Status::Running) {
+            stash_midi();
+            drop_restart_.fetch_add(1, std::memory_order_relaxed);
+        }
         buffer.clear();
         midi.clear();
         bind_out_ch();
@@ -1257,6 +1334,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
             loading_.store(true, std::memory_order_release);
         }
         for (const auto& ev : events) e.board->serial_input(ev.second, 0);
+        drop_loading_.fetch_add(1, std::memory_order_relaxed);
         fader_.write_silent_block(out_ch, n, hr);
         fader_.set_hold(int(std::lround(hr * 0.060)));
         rt_audio_quiet_.store(true, std::memory_order_release);
@@ -1282,15 +1360,18 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
             run_slice(e, std::min(kSlice, double(missing + 1) / a4000::Board::kSampleRate), &e.fifo, &midi);
         }
     };
+    const uint32_t mutes_before = e.board->effect_mutes();
     for (const auto& ev : events) {
         render_to(int(std::clamp(ev.first, 0, n) * ratio));
         e.board->serial_input(ev.second, 0);
     }
     const int need = int(std::ceil(n * ratio)) + 4;
     render_to(need);
+    if (!non_rt) drop_effects_.fetch_add(e.board->effect_mutes() - mutes_before, std::memory_order_relaxed);
     publish(e, false);
     floppy_back(e, false);
     capture_eeprom(e, false);
+    e.board->sync_wave_copy(8);   // sample memory written -> its copy, a little a block (a save then has little left to copy)
     // 44.1 kHz -> the host's rate: the output DAC model (DacModel.h, Settings::dac_model) or the plain 4-point resampler
     const double raw_v = master_vol.load();
     const double v = std::isfinite(raw_v) ? std::clamp(raw_v, 0.0, 1.0) : 0.7;
@@ -1394,6 +1475,7 @@ void Processor::keeper_main()
                 publish(*eng_, false);
                 floppy_back(*eng_, false);
                 capture_eeprom(*eng_, false);
+                eng_->board->sync_wave_copy(64);
             }
         }
         if (fast) { std::this_thread::yield(); continue; }
@@ -1407,6 +1489,7 @@ void Processor::keeper_main()
                 publish(*eng_, false);
                 floppy_back(*eng_, false);
                 capture_eeprom(*eng_, false);
+                eng_->board->sync_wave_copy(64);
             }
         }
         // the folder drive goes back into its folder 3 s after the A4000's last write
@@ -1918,7 +2001,12 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     // snapshots / auto-saves instead of overwriting it with an empty cold-booted board.
     const bool preserve_missing_ref = local_missing_file.isNotEmpty() && local_thresh != kStateThresholdNever;
 
-    // Brief in-memory snapshot under eng_m_; no gzip or disk I/O while holding eng_m_.
+    // Brief in-memory copy under eng_m_, between two audio blocks; the snapshot is packed from it, compressed and written after
+    // eng_m_ is let go, while the machine plays on.
+    std::lock_guard<std::mutex> one_save(save_m_);
+    a4000::StateCapture capture;
+    if (!preserve_missing_ref) capture.prepare(active_a5000());   // (its memory: got before the machine is held)
+    bool captured = false;
     std::vector<uint8_t> raw_state;
     bool have_live_state = false;
     bool snap_a5000 = active_a5000();
@@ -1928,7 +2016,7 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
     const bool wb = settings().writeback;
     juce::String macros;
     {
-        RtFadeGuard fade_guard(*this, true);
+        SaveHold hold(*this);
         std::lock_guard<std::mutex> l(eng_m_);
         macros = fx.save();                             // (with the memory they belong to)
         if (eng_ && eng_->board) {
@@ -1963,14 +2051,15 @@ void Processor::getStateInformation(juce::MemoryBlock& dest)
                     }
                 } ed_guard(e);
 
-                if (e.board->save_state(raw_state)) {
-                    have_live_state = true;
+                if (e.board->capture_state(capture)) {
+                    captured = true;
                     snap_a5000 = e.a5000;
                     snap_simm = e.simm;
                 }
             }
         }
     }
+    if (captured) have_live_state = a4000::Board::pack_state(capture, raw_state);
 
     if (!dirty_floppy_data.empty() && dirty_floppy_file != juce::File()) {
         if (a4000::write_atomic_file(utf8(dirty_floppy_file.getFullPathName()), dirty_floppy_data.data(), dirty_floppy_data.size()))

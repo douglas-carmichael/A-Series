@@ -252,7 +252,7 @@ bool sh2_device::jit_run()
 		return false;
 	}
 	const u32 pc = m_sh2_state->pc;
-	if (pc >= jit::ROM_END - 0x100 || (pc & 1)) {
+	if (pc >= jit::ROM_END - 0x100 || (pc & 1) || pc_hooked(pc)) {
 		if (smu2000::g_pc_prof)
 			smu2000::g_pc_prof_why[2]++;
 		return false;
@@ -954,7 +954,7 @@ sh2_device::jit::code_t sh2_device::jit::compile(sh2_device &cpu, u32 pc)
 			pc_stale = false;
 
 		// 分岐した・止まる命令・遅延スロットの後はブロックを終える
-		if (slot || r == ends || (r != delayed && (i + 1 >= MAX_INSNS || at + 4 >= ROM_END)))
+		if (slot || r == ends || (r != delayed && (i + 1 >= MAX_INSNS || at + 4 >= ROM_END || cpu.pc_hooked(at + 2))))   // (A4000 patch: the hook's addresses)
 			break;
 
 		// 3. 4. 途中の確かめ。周辺に触りうる命令は、割り込みの印か思わぬ pc の変化があれば終わりの処理へ
@@ -1786,7 +1786,7 @@ sh2_device::jit::code_t sh2_device::jit::compile(sh2_device &cpu, u32 pc)
 			pc_stale = false;
 
 		// 分岐した・止まる命令・遅延スロットの後はブロックを終える
-		if (slot || r == ends || (r != delayed && (i + 1 >= MAX_INSNS || at + 4 >= ROM_END)))
+		if (slot || r == ends || (r != delayed && (i + 1 >= MAX_INSNS || at + 4 >= ROM_END || cpu.pc_hooked(at + 2))))   // (A4000 patch: the hook's addresses)
 			break;
 
 		// 3. 4. 途中の確かめ。周辺に触りうる命令は、割り込みの印か思わぬ pc の変化があれば終わりの処理へ

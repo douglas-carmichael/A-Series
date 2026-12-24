@@ -126,7 +126,32 @@ Show easy_show(const EasyParam& p)
     if (p.p4 == 2) return fmt([](int v) { return v == -1 ? juce::String("=Smp") : ch(v); });
     if (p.p4 == 16) return fmt([](int v) { return v == -1 ? juce::String("=Smp") : v ? juce::String(v) : juce::String("off"); });
     if (p.p4 == 4) return fmt(sgn);
+    const auto list = [](const char* const* names, int n) {   // -1: as the sample
+        Show s = fmt([names, n](int v) { return v == -1 ? juce::String("=Smp") : v >= 0 && v < n ? juce::String(names[v]) : juce::String(v); });
+        s.list = true;
+        return s;
+    };
+    static const char* const off_on[] = {"off", "on"};
+    static const char* const porta_to[] = {"off", "=Pgm"};   // (on: as the program's portamento, as the sampler shows it)
+    static const char* const poly_mono[] = {"Poly", "Mono"};
+    if (p.p4 == 12) return list(porta_to, 2);
+    if (p.p4 == 14) return list(off_on, 2);
+    if (p.p4 == 13) return list(poly_mono, 2);
+    if (p.p4 == 21) return list(kOUT1, int(std::size(kOUT1)));
+    if (p.p4 == 23) return list(kOUT2, int(std::size(kOUT2)));
     return {};
+}
+
+int easy_decode(const EasyParam& p, uint8_t byte)
+{
+    if (p.bit >= 0) return (byte >> p.bit) & 2 ? -1 : (byte >> p.bit) & 1;
+    return p.min < 0 && byte > 127 ? int(byte) - 256 : int(byte);
+}
+
+uint8_t easy_encode(const EasyParam& p, uint8_t byte, int v)
+{
+    if (p.bit < 0) return uint8_t(v & 255);
+    return uint8_t((byte & ~(3 << p.bit)) | ((v < 0 ? 3 : v & 1) << p.bit));
 }
 
 Show prog_show(const ProgParam& p, const std::vector<int>& fx_types)
@@ -1168,7 +1193,7 @@ void EditorModel::set_easy(const std::string& prog_no, int idx, const EasyParam&
                  auto it = programs.find(prog_no);     // (still the same entry there)
                  if (it == programs.end() || idx >= int(it->second.entries.size())) return;
                  Entry& en = it->second.entries[size_t(idx)];
-                 if (en.name == name && size_t(e.off) < en.ee.size()) en.ee[size_t(e.off)] = uint8_t(v & 255);
+                 if (en.name == name && size_t(e.off) < en.ee.size()) en.ee[size_t(e.off)] = ed::easy_encode(e, en.ee[size_t(e.off)], v);
              },
              [this, prog_no, idx, e, v] { midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)})); });
 }
@@ -1401,9 +1426,11 @@ void EditorModel::relink(const std::string& prog_no, const Entry& was)
             auto& es = programs[prog_no].entries;
             for (int i = 0; i < int(es.size()); i++) if (es[size_t(i)].name == was.name && es[size_t(i)].type == was.type) idx = i;
             if (idx < 0 || was.ee.size() < 56 || es[size_t(idx)].ee.size() < 56) return;
-            for (const auto& e : ed::easy_params())
-                if (es[size_t(idx)].ee[size_t(e.off)] != was.ee[size_t(e.off)]) edits.push_back({e, was.ee[size_t(e.off)]});
-            for (const auto& [e, v] : edits) es[size_t(idx)].ee[size_t(e.off)] = uint8_t(v);
+            for (const auto& e : ed::easy_params()) {
+                const int v = ed::easy_decode(e, was.ee[size_t(e.off)]);
+                if (ed::easy_decode(e, es[size_t(idx)].ee[size_t(e.off)]) != v) edits.push_back({e, v});
+            }
+            for (const auto& [e, v] : edits) es[size_t(idx)].ee[size_t(e.off)] = ed::easy_encode(e, es[size_t(idx)].ee[size_t(e.off)], v);
         }
         for (const auto& [e, v] : edits) {
             midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)}));
@@ -1815,7 +1842,7 @@ bool EditorModel::current_param(const Zone& z, const SampleParam& p, int& out)
     return true;
 }
 
-bool EditorModel::group_copyable(const std::string& g) { return g != "Wave" && g != "In this program"; }
+bool EditorModel::group_copyable(const std::string& g) { return g != "Wave" && g != "Easy Edit"; }
 bool EditorModel::param_copyable(const SampleParam& p)
 {
     if (!group_copyable(p.group)) return false;

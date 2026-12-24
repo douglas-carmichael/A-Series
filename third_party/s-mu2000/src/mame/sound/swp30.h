@@ -59,6 +59,7 @@ public:
 	// RS7000 patch: a view of `words` 32-bit words at word address `word_base` whose index is ANDed with `keep`
 	// (clear bit 10 and word addresses 0x400 apart alias).  Models a DRAM whose geometry does not match the controller's.
 	void set_sample_ram_view(u8 *base, u32 word_base, size_t words, u32 keep) { m_wave_cache.set_overlay(base, word_base, words, keep); }
+	void set_sample_ram_dirty_map(u8 *map) { m_wave_cache.set_overlay_dirty_map(map); }   // A4000 patch: a byte per 16 KiB written
 	void set_sintab(const u16 *base, size_t count);
 	// A4000 patch: the A4000 firmware's wave-memory port (0x16A2A0 .. 0x16A6BA in OS V1.50): 0x21C = 0x4000 write, 0x8000 read,
 	// both of consecutive words; 0x21E low byte = writes still pending (0 = ready for the next one), bit 15 or 14 = read data ready.
@@ -131,6 +132,7 @@ public:
 	// A4000 patch: the chip's two DAC pairs (m30-m33 >> 4, +-0x20000): 0/1 = the pair run_sample() returns, 2/3 = the second pair
 	s32  dac(int i) const { return m_adc[i & 3]; }
 	// MELO as it leaves for the outputs (the I/O board): muted with the DACs under the A4000 patch
+	u32  a4000_mutes_begun() const { return m_a4000_mutes_begun; }   // A4000 patch
 	s32  melo_out(int i) const { return m_a4000_wave_port ? m_melo_late[i & 15] : melo(i & 15); }
 
 	// S-MU2000: 音が出ないときの手掛かり
@@ -660,8 +662,10 @@ private:
 public:
 	static u64 meg_jit_selftest();
 private:
+	void meg_jit_changed();          // A4000 patch: compiled programs are cached and compiled on a thread of their own
 	void meg_jit_rebuild();
-	void meg_jit_invalidate();
+	static bool meg_jit_async();
+	static u32 meg_jit_delay();
 	bool meg_jit_run();
 	std::unique_ptr<meg_jit, void (*)(meg_jit *)> m_jit{nullptr, &meg_jit_delete};
 	// S-MU2000: MEG の定数の値が変わるたびに 1 増える（JIT の定数を焼き込んだ版を捨てる印）。
@@ -694,6 +698,7 @@ private:
 	u16 m_wave_access = 0, m_revram_enable = 0;
 	u16 m_revram_enable_fw = 0;       // A4000 patch: what the firmware wrote; m_revram_enable has every region off during a hold
 	bool m_a4000_wave_port = false;   // A4000 patch
+	u32 m_a4000_mutes_begun = 0;      // A4000 patch: mutes the firmware's effect changes began (a host's count, not state)
 	bool m_a4000_meg_off = false;     // A4000 patch: set_a4000_meg_off
 	u8 m_a4000_clear_bits = 0;        // A4000 patch: delay-memory regions being cleared (the outputs are muted meanwhile)
 	u64 m_a4000_clear_end = 0;

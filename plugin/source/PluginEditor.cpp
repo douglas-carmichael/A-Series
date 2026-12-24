@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "EditorTheme.h"
 
 #include <algorithm>
 #include <cmath>
@@ -227,6 +228,35 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     show_size(100);
     size_box.setTooltip("How big Settings is drawn (its own, not the panel's); dragging the window's width zooms it too");
     size_box.onChange = [this] { if (size_box.getSelectedId() > 0 && on_size) on_size(size_box.getSelectedId()); };
+    drop_seen.setComponentID("drop_seen");
+    drop_meant.setComponentID("drop_meant");
+    for (juce::Label* l : {&drop_seen, &drop_meant}) {
+        l->setMinimumHorizontalScale(0.8f);
+        l->setTooltip("Counted by the plug-in since it was loaded or the counts were reset.  Late: a block took longer to make than it "
+                      "takes to play.  It cannot see dropouts that happen elsewhere in the DAW or the audio driver");
+    }
+    drop_seen.setColour(juce::Label::textColourId, kText);
+    drop_meant.setColour(juce::Label::textColourId, kDim);
+    drop_meant.setFont(juce::Font(12.5f));
+    drop_reset.onClick = [this] { proc.reset_dropouts(); sync_from_processor(); };
+    theme_label.setText("Theme", juce::dontSendNotification);
+    theme_dir_label.setText("Theme folder", juce::dontSendNotification);
+    for (juce::Label* l : {&theme_label, &theme_dir_label}) l->setColour(juce::Label::textColourId, kText);
+    theme_dir_path.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF1B1E25));
+    theme_dir_path.setColour(juce::Label::outlineColourId, juce::Colour(0xFF454C5A));
+    theme_dir_path.setMinimumHorizontalScale(1.0f);
+    theme_box.setTooltip("The editor's colours and layout.  Built in: Bauhaus Light, Bauhaus Dark, Modern; your own are the .a5ktheme files in the theme folder");
+    theme_reload.setTooltip("Read the theme folder and the chosen theme's file again");
+    theme_copy.setTooltip("Write the chosen theme into the theme folder as a new theme, every setting spelled out, to change as you like");
+    theme_box.onChange = [this] { if (theme_box.getSelectedId() > 0) pick_theme(theme_box.getText()); };
+    theme_reload.onClick = [this] { pick_theme(theme_choice::name()); };
+    theme_copy.onClick = [this] { copy_theme(); };
+    theme_dir_choose.onClick = [this] { choose_theme_folder(); };
+    theme_dir_clear.onClick = [this] { theme_choice::set(theme_choice::name(), {}); proc.remember_layout(); list_themes(); };
+    theme_box.setComponentID("theme");
+    for (juce::Component* c : {(juce::Component*)&h_theme, (juce::Component*)&theme_label, (juce::Component*)&theme_box, (juce::Component*)&theme_reload, (juce::Component*)&theme_copy,
+                               (juce::Component*)&theme_dir_label, (juce::Component*)&theme_dir_path, (juce::Component*)&theme_dir_choose, (juce::Component*)&theme_dir_clear})
+        content.addAndMakeVisible(c);
     for (juce::Component* c : {(juce::Component*)&size_box, (juce::Component*)&h_displays, (juce::Component*)&lcd_look, (juce::Component*)&fb_look,
                                (juce::Component*)&h_machine, (juce::Component*)&machine_label, (juce::Component*)&machine, (juce::Component*)&simm_label, (juce::Component*)&simm,
                                (juce::Component*)&state_thresh_label, (juce::Component*)&state_thresh,
@@ -234,6 +264,7 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
                                (juce::Component*)&h_floppy, (juce::Component*)&floppy_state, (juce::Component*)&insert, (juce::Component*)&eject, (juce::Component*)&clear_lib,
                                (juce::Component*)&h_options, (juce::Component*)&writeback, (juce::Component*)&turbo, (juce::Component*)&fast_load, (juce::Component*)&dac_model,
                                (juce::Component*)&multi_label, (juce::Component*)&multi, (juce::Component*)&multi_note,
+                               (juce::Component*)&h_dropouts, (juce::Component*)&drop_seen, (juce::Component*)&drop_meant, (juce::Component*)&drop_reset,
                                (juce::Component*)&h_folders, (juce::Component*)&id_label, (juce::Component*)&scsi_id, (juce::Component*)&size_label, (juce::Component*)&scsi_size, (juce::Component*)&apply, (juce::Component*)&kept,
                                (juce::Component*)&internal_label, (juce::Component*)&internal_info, (juce::Component*)&backup, (juce::Component*)&renew,
                                (juce::Component*)&reset, (juce::Component*)&status, (juce::Component*)&note, (juce::Component*)&home, (juce::Component*)&version})
@@ -396,7 +427,57 @@ void SettingsPanel::load()
     sync_machine_and_state();
     ui_seq_seen_ = proc.ui_state_seq();
     refresh(false);
+    list_themes();
     timerCallback();
+}
+
+void SettingsPanel::list_themes()
+{
+    const juce::File folder = proc.theme_folder();
+    const juce::StringArray names = th::theme_names(folder);
+    const juce::String chosen = theme_choice::name();
+    theme_box.clear(juce::dontSendNotification);
+    for (int i = 0; i < names.size(); i++) {
+        if (i == th::NTHEMES) theme_box.addSeparator();
+        theme_box.addItem(names[i], i + 1);
+    }
+    if (const int i = names.indexOf(chosen); i >= 0) theme_box.setSelectedId(i + 1, juce::dontSendNotification);
+    else theme_box.setText(chosen + " (not found)", juce::dontSendNotification);
+    theme_dir_path.setText(folder.getFullPathName(), juce::dontSendNotification);
+    theme_dir_path.setColour(juce::Label::textColourId, theme_choice::folder().isEmpty() ? kDim : kText);
+}
+
+void SettingsPanel::pick_theme(const juce::String& name)
+{
+    theme_choice::set(name, theme_choice::folder());   // (an open editor follows)
+    proc.remember_layout();
+    const juce::StringArray wrong = th::use_theme(name, proc.theme_folder());
+    list_themes();
+    if (!wrong.isEmpty()) say("theme: " + wrong[0] + (wrong.size() > 1 ? " (and " + juce::String(wrong.size() - 1) + " more)" : juce::String()));
+}
+
+void SettingsPanel::copy_theme()
+{
+    const juce::File folder = proc.theme_folder();
+    if (!folder.createDirectory()) { say("the theme folder cannot be made: " + folder.getFullPathName()); return; }
+    th::use_theme(theme_choice::name(), folder);
+    juce::String base = th::active.name + " copy", name = base;
+    for (int n = 2; folder.getChildFile(name + th::FILE_END).exists(); n++) name = base + " " + juce::String(n);
+    const juce::File f = folder.getChildFile(name + th::FILE_END);
+    if (!f.replaceWithText(th::theme_text())) { say("cannot write " + f.getFullPathName()); return; }
+    pick_theme(name);
+    say("wrote " + f.getFileName());
+}
+
+void SettingsPanel::choose_theme_folder()
+{
+    chooser = std::make_unique<juce::FileChooser>("Theme folder", proc.theme_folder());
+    juce::Component::SafePointer<SettingsPanel> sp(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [sp](const juce::FileChooser& c) {
+        if (!sp || c.getResult() == juce::File()) return;
+        theme_choice::set(theme_choice::name(), c.getResult().getFullPathName());
+        sp->pick_theme(theme_choice::name());
+    });
 }
 
 void SettingsPanel::refresh_row(int row)
@@ -549,6 +630,13 @@ void SettingsPanel::sync_from_processor()
     if (proc.cd_name().isNotEmpty()) s << "  CD-ROM: " << proc.cd_name() << ".";
     internal_info.setText(proc.internal_info() + "   " + proc.internal_file().getParentDirectory().getFullPathName(), juce::dontSendNotification);
     status.setText(s, juce::dontSendNotification);
+    const Processor::Dropouts d = proc.dropouts();
+    drop_seen.setText("Late blocks: " + juce::String(d.late) + "    Silent, machine busy: " + juce::String(d.busy) +
+                          "    Longest block: " + juce::String(d.worst_percent) + "% of its time",
+                      juce::dontSendNotification);
+    drop_meant.setText("Muted on purpose: disk loading " + juce::String(d.loading) + " blocks, restart or restore " +
+                           juce::String(d.restart) + " blocks, effect changes " + juce::String(d.effects) + " times",
+                       juce::dontSendNotification);
     const Settings cur = proc.settings();
     if (cur.library != paths[1]) {
         paths[1] = cur.library;
@@ -579,6 +667,16 @@ void SettingsPanel::resized()
     lcd_look.setBounds(L, y, R - L, 30); y += 34;
     fb_look.setBounds(L, y, R - L, 30); y += 30 + 10;
     const int avail = R - L;
+    heading(h_theme);
+    theme_label.setBounds(L, y, 156, rh);
+    theme_box.setBounds(L + 156, y, avail - 156 - 6 - 84 - 6 - 120, rh);
+    theme_reload.setBounds(R - 120 - 6 - 84, y, 84, rh);
+    theme_copy.setBounds(R - 120, y, 120, rh); y += rh + gap;
+    theme_dir_label.setBounds(L, y, 156, rh);
+    theme_dir_clear.setBounds(R - 60, y, 60, rh);
+    theme_dir_choose.setBounds(R - 60 - 6 - 84, y, 84, rh);
+    theme_dir_path.setBounds(L + 156, y, R - 60 - 12 - 84 - (L + 156), rh);
+    y += rh + 10;
     heading(h_machine);
     machine_label.setBounds(L, y, 156, rh);
     machine.setBounds(L + 156, y, avail - 156, rh); y += rh + gap;
@@ -613,6 +711,11 @@ void SettingsPanel::resized()
     multi_label.setBounds(L, y, 156, rh);
     multi.setBounds(L + 156, y, 130, rh);
     multi_note.setBounds(L + 296, y, R - L - 296, rh); y += rh;
+    y += 10;
+    heading(h_dropouts);
+    drop_reset.setBounds(R - 120, y, 120, rh);
+    drop_seen.setBounds(L, y, R - L - 126, rh); y += rh;
+    drop_meant.setBounds(L, y, R - L, 20); y += 20;
     y += 10;
     heading(h_folders);
     const int nameW = 168, btnW = 84;

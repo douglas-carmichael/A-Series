@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <new>
 #include <string_view>
+#include <thread>
 
 #include "aieb1.hpp"
 #include "eeprom24.hpp"
@@ -240,6 +243,48 @@ static bool boot_standin(std::vector<uint8_t> &f, const std::vector<uint8_t> &im
     return true;
 }
 
+// ---- saving while running ----------------------------------------------------------------------------------------------
+
+namespace {
+// The sample memory as it was when the machine's thread last copied each page: what a capture's snapshot is packed from, so
+// that packing does not need the machine.  calloc: pages of samples that were never loaded take no memory.
+struct WaveCopy {
+    std::atomic<bool> held{false};   // by a capture being packed, or by whoever is copying pages in
+    uint8_t *const data;
+    const size_t size;
+    explicit WaveCopy(size_t n) : data(static_cast<uint8_t *>(std::calloc(n ? n : 1, 1))), size(n)
+    {
+        if (!data) throw std::bad_alloc();
+    }
+    ~WaveCopy() { std::free(data); }
+    WaveCopy(const WaveCopy &) = delete;
+    WaveCopy &operator=(const WaveCopy &) = delete;
+};
+constexpr size_t kWavePages(size_t bytes) { return (bytes + kWaveRamPageBytes - 1) / kWaveRamPageBytes; }
+static_assert(kWaveRamPageBytes == size_t(1) << flat_space<25, 2, -2>::kOverlayDirtyShift, "one page size for both");
+}  // namespace
+
+struct StateCapture::Data {
+    std::vector<uint8_t> head;          // room for the header, then everything before the sample memory
+    std::vector<uint8_t> floppy;        // the mounted floppy: only its checksum goes into the snapshot
+    size_t floppy_hash_at = 0;          // where in `head` (0: no floppy)
+    std::shared_ptr<WaveCopy> wave;     // held while set
+    uint32_t cpu_hz = 0;
+    uint64_t flash_hash = 0, slave_flash_hash = 0;
+    uint8_t flags = 0, dip = 0, slave_dip = 0;
+
+    void release()
+    {
+        if (wave) wave->held.store(false, std::memory_order_release);
+        wave.reset();
+        floppy_hash_at = 0;
+    }
+    ~Data() { release(); }
+};
+
+StateCapture::StateCapture() : d_(std::make_unique<Data>()) {}
+StateCapture::~StateCapture() = default;
+
 // ---- the board ---------------------------------------------------------------------------------------------------------
 
 struct Board::Impl {
@@ -261,6 +306,9 @@ struct Board::Impl {
     // 0xD80000: the SWP30B (docs/FINDINGS.md section 13).  Byte offset / 2 = the chip's register index (64 channels x 64 slots).
     swp30_device swp;
     std::vector<uint8_t> wave_ram;        // sample memory (SIMMs), from chip word 0
+    std::vector<uint8_t> wave_dirty;      // a byte per page of it, set by the chips' writes
+    std::shared_ptr<WaveCopy> wave_copy;  // (sync_wave_copy)
+    size_t wave_dirty_next = 0;
     std::vector<u16> sintab;
     uint64_t swp_frames = 0;              // frames rendered since reset
     const bool melo_log = std::getenv("A4K_MELO_LOG") != nullptr;   // (docs/FINDINGS.md 30: which outputs a setting reaches)
@@ -279,6 +327,32 @@ struct Board::Impl {
     double dc_x[2] = {}, dc_y[2] = {};    // DC blocker state
     size_t audio_head = 0;
     void swp_catch_up() { swp_catch_up_to(cpu->total_cycles()); }
+    // The written pages -> wave_copy; the caller holds it.  A page with the same bytes is not written again, so zero pages of the
+    // copy stay untouched (and take no memory).
+    size_t copy_dirty_pages(size_t max_pages)
+    {
+        const size_t n = wave_dirty.size();
+        size_t done = 0, at = wave_dirty_next < n ? wave_dirty_next : 0, left = n;
+        while (left && done < max_pages) {
+            const size_t run = std::min(left, n - at);
+            const auto *hit = static_cast<const uint8_t *>(std::memchr(wave_dirty.data() + at, 1, run));
+            if (!hit) {
+                left -= run;
+                at = at + run == n ? 0 : at + run;
+                continue;
+            }
+            const size_t page = size_t(hit - wave_dirty.data());
+            left -= page - at + 1;
+            at = page + 1 == n ? 0 : page + 1;
+            wave_dirty[page] = 0;
+            const size_t off = page * kWaveRamPageBytes, len = std::min(kWaveRamPageBytes, wave_ram.size() - off);
+            if (std::memcmp(wave_copy->data + off, wave_ram.data() + off, len) != 0)
+                std::memcpy(wave_copy->data + off, wave_ram.data() + off, len);
+            done++;
+        }
+        wave_dirty_next = at;
+        return done;
+    }
     // Both SWP30Bs run in step from one frame counter, brought up to the time of whichever CPU touches its chip.  A5000: the slave chip's
     // MELO serial outputs are wired to the master chip's MELI inputs (as the MU2000's two SWP30s), so its voices reach the master's mixer.
     void swp_catch_up_to(uint64_t now);
@@ -684,7 +758,10 @@ struct Board::Impl {
             swp.set_wave_rom(nullptr, 0);
             if (alloc_wave_ram) {
                 wave_ram.assign(size_t(total) << 20, 0);
+                wave_dirty.assign(kWavePages(wave_ram.size()), 0);
+                wave_copy = std::make_shared<WaveCopy>(wave_ram.size());   // (both all zero: nothing to copy yet)
                 swp.set_sample_ram_at(wave_ram.data(), u32(0x2000000 - (wave_ram.size() >> 2)), wave_ram.size());
+                swp.set_sample_ram_dirty_map(wave_dirty.data());
             }
             swp.set_a4000_wave_port(true);
         }
@@ -1121,6 +1198,7 @@ struct Board::Impl::Slave {
     uint8_t led = 0;
     std::map<uint32_t, Board::Unmapped> unmapped;
     std::vector<uint32_t> trace_pcs;      // A4K_STRACEPC=hex,...
+    std::vector<uint8_t> hook_filter;     // the addresses slave_hook acts on (with no tracing on)
     bool tty_stderr = std::getenv("A4K_SLAVE_TTY") != nullptr;
     uint64_t flash_hash = 0;
 
@@ -1136,15 +1214,20 @@ struct Board::Impl::Slave {
         for (auto &d : cfg.m_devices) d->set_machine(&machine);
         // the same sample memory as the master's chip (one SIMM bank on the wave bus [?])
         swp.set_wave_rom(nullptr, 0);
-        if (!m.wave_ram.empty())
+        if (!m.wave_ram.empty()) {
             swp.set_sample_ram_at(m.wave_ram.data(), u32(0x2000000 - (m.wave_ram.size() >> 2)), m.wave_ram.size());
+            swp.set_sample_ram_dirty_map(m.wave_dirty.data());
+        }
         swp.set_a4000_wave_port(true);
         swp.set_sintab(m.sintab.data(), m.sintab.size());
         build_bus();
         cpu->set_program_bus(&bus);
         cpu->sci_rx_w<0>(1);
         cpu->sci_rx_w<1>(1);
-        cpu->set_pc_hook(&Impl::slave_hook_thunk, &m, nullptr);
+        // the slave's hook has one address, its idle loop (slave_hook): the other instructions skip the call, and the JIT can run them
+        hook_filter.assign(0x400000 >> 7, 0);
+        hook_filter[0x00042F4A >> 7] |= uint8_t(1u << ((0x00042F4A >> 4) & 7));
+        cpu->set_pc_hook(&Impl::slave_hook_thunk, &m, hook_filter.data());
         if (const char *e = std::getenv("A4K_STRACEPC"))
             for (const char *q = e; *q;) { char *end; const unsigned long v = std::strtoul(q, &end, 16); if (end == q) break; trace_pcs.push_back(uint32_t(v)); q = *end ? end + 1 : end; }
     }
@@ -1324,7 +1407,7 @@ void Board::Impl::update_hook_filter()
     const bool every = !trace_pcs.empty() || prof_on || svc_on || jump_limit || slave_traces;
     const uint8_t *f = every || hook_filter.empty() ? nullptr : hook_filter.data();
     if (cpu) cpu->set_pc_hook_filter(f);
-    if (slave && slave->cpu) slave->cpu->set_pc_hook_filter(f);
+    if (slave && slave->cpu) slave->cpu->set_pc_hook_filter(every || slave->hook_filter.empty() ? nullptr : slave->hook_filter.data());
 }
 void Board::Impl::slave_run_until(uint64_t t)
 {
@@ -1755,6 +1838,11 @@ uint8_t Board::slave_onchip8(uint32_t a) { return p_->slave ? p_->slave->cpu->in
 bool Board::aux_out() const { return p_->aux_out; }
 bool Board::output_mutes() const { return p_->mutes; }
 bool Board::fast() const { return p_->fast_mode; }
+uint32_t Board::effect_mutes() const
+{
+    // (one change writes to both of an A5000's chips: the larger count, not the sum)
+    return std::max(p_->swp.a4000_mutes_begun(), p_->slave ? p_->slave->swp.a4000_mutes_begun() : 0u);
+}
 unsigned Board::midi_speed() const { return p_->midi_in_speed; }
 
 namespace {
@@ -1898,12 +1986,41 @@ bool inspect_state_header(const uint8_t *data, size_t size, StateInfo &out, std:
 
 bool Board::save_state(std::vector<uint8_t> &out)
 {
-    if (!p_) return false;
+    StateCapture c;
+    return capture_state(c) && pack_state(c, out);
+}
+
+void StateCapture::prepare(bool a5000)
+{
+    // header + the RAMs + the chips', peripherals' and queues' state
+    d_->release();
+    d_->head.resize(kBoardStateHeaderSize + size_t(kDramSize) * (a5000 ? 2 : 1) + (size_t(4) << 20));
+    d_->head.clear();
+    d_->floppy.resize(1440u * 1024u);
+    d_->floppy.clear();
+}
+
+size_t Board::sync_wave_copy(size_t max_pages)
+{
+    if (!p_ || !p_->wave_copy) return 0;
+    WaveCopy &w = *p_->wave_copy;
+    if (w.held.exchange(true, std::memory_order_acquire)) return 0;
+    const size_t n = p_->copy_dirty_pages(max_pages);
+    w.held.store(false, std::memory_order_release);
+    return n;
+}
+
+bool Board::capture_state(StateCapture &c)
+{
+    if (!p_ || !p_->wave_copy) return false;
     Impl &d = *p_;
+    StateCapture::Data &k = *c.d_;
+    k.release();
     d.start();
     if (d.slave) d.slave_run_until(d.cpu->total_cycles());
     d.swp_catch_up();
 
+    std::vector<uint8_t> &out = k.head;
     out.clear();
     out.reserve(kBoardStateHeaderSize + d.dram.size() + (d.slave ? d.slave->dram.size() : 0) + (1u << 20));
     out.resize(kBoardStateHeaderSize, 0);
@@ -1970,10 +2087,14 @@ bool Board::save_state(std::vector<uint8_t> &out)
     d.fdc.state(s);
     {
         const bool fd_has = d.fdc.has_disk();
-        const uint64_t fd_hash = fd_has ? fnv1a_64(d.fdc.image().data(), d.fdc.image().size()) : 0;
         bool has_v = fd_has;
-        uint64_t hash_v = fd_hash;
-        s.v(has_v); s.v(hash_v);
+        uint64_t hash_v = 0;                  // (pack_state: summing 1.4 MB a byte at a time is too slow to do here)
+        s.v(has_v);
+        if (fd_has) {
+            k.floppy.assign(d.fdc.image().begin(), d.fdc.image().end());
+            k.floppy_hash_at = out.size();
+        }
+        s.v(hash_v);
     }
     d.spc.state(s);
 
@@ -1987,27 +2108,55 @@ bool Board::save_state(std::vector<uint8_t> &out)
         s.v(d.slave->uart); s.v(d.slave->thre); s.v(d.slave->led);
     }
 
-    encode_wave_ram(d.wave_ram.data(), d.wave_ram.size(), s);
+    if (!s.ok()) return false;
+
+    k.cpu_hz = d.opt.cpu_hz;
+    k.flash_hash = d.flash_hash;
+    k.slave_flash_hash = d.slave ? d.slave->flash_hash : 0;
+    k.flags = uint8_t((d.opt.a5000 ? 1u : 0u) | (d.slave ? 2u : 0u) | kAbiFlags);
+    k.dip = d.opt.dip;
+    k.slave_dip = d.opt.slave_dip;
+
+    while (d.wave_copy->held.exchange(true, std::memory_order_acquire))   // (an earlier capture still being packed)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    k.wave = d.wave_copy;
+    d.copy_dirty_pages(~size_t(0));
+    return true;
+}
+
+bool Board::pack_state(StateCapture &c, std::vector<uint8_t> &out)
+{
+    StateCapture::Data &k = *c.d_;
+    if (!k.wave) return false;
+    if (k.floppy_hash_at) {
+        const uint64_t h = fnv1a_64(k.floppy.data(), k.floppy.size());
+        std::memcpy(k.head.data() + k.floppy_hash_at, &h, sizeof h);
+    }
+    out = std::move(k.head);
+    k.head.clear();
+
+    rs7000lcd::StateIO s(out);
+    encode_wave_ram(k.wave->data, k.wave->size, s);
     s.tag("end");
+    const uint64_t wave_ram_bytes = uint64_t(k.wave->size);
+    k.release();
     if (!s.ok()) return false;
 
     const uint64_t payload_bytes = uint64_t(out.size() - kBoardStateHeaderSize);
     const uint64_t payload_hash = fnv1a_64(out.data() + kBoardStateHeaderSize, size_t(payload_bytes));
-    const uint64_t slave_flash_hash = d.slave ? d.slave->flash_hash : 0;
-    const uint8_t flags = uint8_t((d.opt.a5000 ? 1u : 0u) | (d.slave ? 2u : 0u) | kAbiFlags);
 
     uint8_t *hdr = out.data();
     std::memcpy(hdr + 0, kBoardStateMagic, 8);
     put_le32(hdr + 8, kBoardStateVersion);
-    put_le32(hdr + 12, d.opt.cpu_hz);
+    put_le32(hdr + 12, k.cpu_hz);
     put_le64(hdr + 16, payload_bytes);
     put_le64(hdr + 24, payload_hash);
-    put_le64(hdr + 32, d.flash_hash);
-    put_le64(hdr + 40, slave_flash_hash);
-    put_le64(hdr + 48, uint64_t(d.wave_ram.size()));
-    hdr[56] = flags;
-    hdr[57] = d.opt.dip;
-    hdr[58] = d.opt.slave_dip;
+    put_le64(hdr + 32, k.flash_hash);
+    put_le64(hdr + 40, k.slave_flash_hash);
+    put_le64(hdr + 48, wave_ram_bytes);
+    hdr[56] = k.flags;
+    hdr[57] = k.dip;
+    hdr[58] = k.slave_dip;
     hdr[59] = kSwpBackendSmu2000;
     put_le32(hdr + 60, kChipStateVersion);
     return true;
@@ -2167,6 +2316,10 @@ bool Board::load_state(const uint8_t *data, size_t size, std::string *err)
     if (!s.ok()) return fail(s.error());
     if (s.position() != size_t(payload_bytes)) return fail("saved state has trailing bytes");
 
+    // (allocated before the commit: that cannot fail)
+    auto new_copy = std::make_shared<WaveCopy>(cur.wave_ram.size());
+    std::vector<uint8_t> new_dirty(kWavePages(cur.wave_ram.size()), 0);
+
     // Phase 3: infallible commit — reconcile host floppy & SCSI media, swap wave_ram, preserve pointers, re-sync IRQs.
     {
         const uint64_t now = d.cpu->total_cycles();
@@ -2219,10 +2372,16 @@ bool Board::load_state(const uint8_t *data, size_t size, std::string *err)
     const u32 wr_base = u32(0x2000000 - (d.wave_ram.size() >> 2));
     d.swp.set_sample_ram_at(d.wave_ram.data(), wr_base, d.wave_ram.size());
     if (d.slave) d.slave->swp.set_sample_ram_at(d.wave_ram.data(), wr_base, d.wave_ram.size());
+    d.wave_dirty = std::move(new_dirty);
+    d.wave_copy = std::move(new_copy);
+    d.swp.set_sample_ram_dirty_map(d.wave_dirty.data());
+    if (d.slave) d.slave->swp.set_sample_ram_dirty_map(d.wave_dirty.data());
     {
         rs7000lcd::StateIO wr_s(data + kBoardStateHeaderSize + wr_off, size_t(payload_bytes) - wr_off);
         decode_wave_ram(d.wave_ram.data(), d.wave_ram.size(), wr_s);
     }
+    std::fill(d.wave_dirty.begin(), d.wave_dirty.end(), uint8_t(1));   // the whole copy now, not during the audio that follows
+    d.copy_dirty_pages(~size_t(0));
 
     // Preserve host-owned pointers and debug trace hooks.
     d.aieb1 = cur.aieb1;

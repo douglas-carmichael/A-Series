@@ -45,7 +45,12 @@
 #endif
 
 #include <cstdlib>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #if SMU2000_MEG_JIT
@@ -286,6 +291,18 @@ struct swp30_device::meg_jit {
 		// S-MU2000: 訳したときのリバーブ RAM の区画の有効・無効（0x80e）。
 		// 無効な区画への出し入れは訳すときに省くので、変わったら訳し直す
 		u16 revram_enable = 0;
+		code() = default;
+		code(const code &) = delete;
+		code &operator=(const code &) = delete;
+		void swap(code &o)
+		{
+			std::swap(fn, o.fn);
+			std::swap(buf, o.buf);
+			std::swap(buf_size, o.buf_size);
+			std::swap(d3, o.d3);
+			std::swap(d2, o.d2);
+			std::swap(revram_enable, o.revram_enable);
+		}
 		~code()
 		{
 #if SMU2000_MEG_JIT
@@ -295,22 +312,205 @@ struct swp30_device::meg_jit {
 		}
 	};
 
-	// gen: 定数を実行時に読む版（いつでも使える）。spec: 今の定数を焼き込んだ版。
-	// 定数は firmware がエフェクトを組むときにまとめて書き、そのあとはほとんど変わらない。
-	// 変わってから STABLE サンプルのあいだ動かなければ spec を作り、次に変わった瞬間に gen へ戻す
-	code gen, spec;
-	const meg_state::op *ops = nullptr;
-	u32 spec_const_gen = 0;
+	// A4000 patch: everything the code is made from (except the constants of a baked version): equal sources give equal code.
+	// The op table is compared byte for byte; build_ops() and meg_ops_rebuild() clear each entry's padding first
+	struct source {
+		std::array<meg_state::op, 0x180> ops;
+		u32 d3 = 0, d2 = 0;
+		u16 revram_enable = 0;
+		u64 hash = 0;
+		void set(const meg_state::op *from, u32 new_d3, u32 new_d2, u16 enable)
+		{
+			std::memcpy(ops.data(), from, sizeof(ops));
+			d3 = new_d3;
+			d2 = new_d2;
+			revram_enable = enable;
+			u64 h = 0xcbf29ce484222325ull ^ (u64(d3) << 40) ^ (u64(d2) << 32) ^ enable;
+			const u8 *p = reinterpret_cast<const u8 *>(ops.data());
+			size_t n = sizeof(ops);
+			for (; n >= 8; n -= 8, p += 8) {
+				u64 w;
+				std::memcpy(&w, p, 8);
+				h = (h ^ w) * 0x100000001b3ull;
+				h ^= h >> 29;
+			}
+			for (; n; n--, p++)
+				h = (h ^ *p) * 0x100000001b3ull;
+			hash = h;
+		}
+		bool same(const source &o) const
+		{
+			return hash == o.hash && d3 == o.d3 && d2 == o.d2 && revram_enable == o.revram_enable
+				&& !std::memcmp(ops.data(), o.ops.data(), sizeof(ops));
+		}
+	};
+
+	// A4000 patch: one compiled effects program, kept for when it comes back
+	struct entry {
+		source src;
+		// gen: 定数を実行時に読む版（いつでも使える）。spec: 定数を焼き込んだ版（spec_const の値のときだけ使う）
+		code gen, spec;
+		std::array<s16, 0x180> spec_const = {};
+		u64 used = 0;
+	};
+
+	// A4000 patch: a compile to be done.  The compiler thread reads only this (and addresses inside meg_state and swp30_device, never
+	// their values), so the chip goes on running in the interpreter meanwhile
+	struct job {
+		source src;
+		std::array<s16, 0x180> consts = {};
+		bool bake = false;
+		bool ram_ok = false;
+		const u16 *sintab = nullptr;
+		bool ok = false;
+		code out;
+	};
+
+	static constexpr size_t CACHE = 48;          // programs kept (each effect change leaves 2-5, silent regions a few more)
+	static constexpr u32 STABLE = 8192;
+	enum : int { IDLE, ASKED, DONE };            // who owns `work`: IDLE/DONE the chip's thread, ASKED the compiler's
+
+	std::vector<std::unique_ptr<entry>> cache;
+	entry *cur = nullptr;                        // the entry for the program now in the chip, or none yet
+	source want;                                 // that program
+	bool failed = false;                         // it cannot be compiled
+	u64 tick = 0;
+
 	u32 seen_const_gen = 0;
 	u32 stable = 0;
 	bool spec_tried = false;
-	static constexpr u32 STABLE = 8192;
+	bool spec_ok = false;                        // cur->spec was made with the constants the chip holds now
+	bool spec_check = true;
+
+	meg_state &ms;
+	swp30_device &swp;
+	job work;
+	std::atomic<int> state{IDLE};
+	std::mutex mutex;
+	std::condition_variable wake;
+	bool quit = false;
+	std::thread worker;
+
+	meg_jit(meg_state &ms_, swp30_device &swp_) : ms(ms_), swp(swp_)
+	{
+		cache.reserve(CACHE);
+		if (!meg_jit_async())
+			return;
+		try {
+			worker = std::thread([this] { work_loop(); });
+		} catch (...) {                          // no thread to be had: compile on the chip's own
+		}
+	}
+	~meg_jit()
+	{
+		if (!worker.joinable())
+			return;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			quit = true;
+		}
+		wake.notify_one();
+		worker.join();
+	}
 
 #if SMU2000_MEG_JIT
 	static u32 call_lfo(meg_state *ms, u32 lfo) { return ms->get_lfo(int(lfo)); }
 #endif
 
-	bool build(code &c, meg_state &ms, const meg_state::op *ops, swp30_device &swp, bool bake);
+	bool build(code &c, const job &from, meg_state &ms, swp30_device &swp);
+
+	void work_loop()
+	{
+		for (;;) {
+			{
+				std::unique_lock<std::mutex> lock(mutex);
+				wake.wait(lock, [this] { return quit || state.load(std::memory_order_acquire) == ASKED; });
+				if (quit)
+					return;
+			}
+			work.ok = build(work.out, work, ms, swp);
+			state.store(DONE, std::memory_order_release);
+		}
+	}
+
+	entry *find(const source &src)
+	{
+		for (auto &e : cache)
+			if (e->src.same(src)) {
+				e->used = ++tick;
+				return e.get();
+			}
+		return nullptr;
+	}
+
+	// a place for a new program: a free one, or the one unused longest
+	entry *slot(const source &src)
+	{
+		entry *e = nullptr;
+		if (cache.size() < CACHE) {
+			cache.push_back(std::make_unique<entry>());
+			e = cache.back().get();
+		} else
+			for (auto &c : cache)
+				if (c.get() != cur && (!e || c->used < e->used))
+					e = c.get();
+		e->src = src;
+		e->gen.fn = nullptr;
+		e->spec.fn = nullptr;
+		e->used = ++tick;
+		return e;
+	}
+
+	// take what the compiler thread has finished
+	void collect()
+	{
+		if (state.load(std::memory_order_acquire) != DONE)
+			return;
+#if defined(__aarch64__)
+		__asm__ volatile("isb");                 // this core is about to run instructions another one wrote
+#endif
+		entry *e = work.ok ? find(work.src) : nullptr;
+		if (work.ok && !work.bake) {
+			if (!e)
+				e = slot(work.src);
+			e->gen.swap(work.out);
+		} else if (e) {
+			e->spec.swap(work.out);
+			e->spec_const = work.consts;
+		}
+		if (work.src.same(want)) {
+			if (!work.ok && !work.bake)
+				failed = true;
+			if (!cur)
+				cur = find(want);
+			spec_check = true;
+		}
+		state.store(IDLE, std::memory_order_relaxed);
+	}
+
+	// ask for `want` to be compiled.  False: not now (the compiler thread is busy), ask again
+	bool submit(bool bake)
+	{
+		if (state.load(std::memory_order_acquire) != IDLE)
+			return false;
+		work.src = want;
+		work.consts = ms.m_const;
+		work.bake = bake;
+		work.ram_ok = swp.m_reverb_ram.size() >= 0x40000;
+		work.sintab = swp.m_sintab.count() >= 0x8000 ? swp.m_sintab.target() : nullptr;
+		if (!worker.joinable()) {
+			work.ok = build(work.out, work, ms, swp);
+			state.store(DONE, std::memory_order_relaxed);
+			collect();
+			return true;
+		}
+		if (!mutex.try_lock())
+			return false;
+		state.store(ASKED, std::memory_order_release);
+		mutex.unlock();
+		wake.notify_one();
+		return true;
+	}
 };
 
 void swp30_device::meg_jit_delete(meg_jit *j)
@@ -368,68 +568,95 @@ bool swp30_device::meg_jit_enabled()
 #endif
 }
 
-void swp30_device::meg_jit_rebuild()
+bool swp30_device::meg_jit_async()
+{
+	static const bool on = [] {
+		const char *e = std::getenv("SMU2000_MEG_ASYNC");
+		return !(e && e[0] == '0');
+	}();
+	return on;
+}
+
+// how many samples without a further write before a program is compiled.  On the compiler thread a needless compile costs the
+// sound nothing, so it can be asked for sooner
+u32 swp30_device::meg_jit_delay()
+{
+	static const u32 delay = meg_jit_async() ? 16 : 64;
+	return delay;
+}
+
+// A4000 patch: the program, its maps or the delay-memory regions changed.  A program seen before runs compiled from this sample
+// on; a new one runs in the interpreter until it has been compiled
+void swp30_device::meg_jit_changed()
 {
 	if (!meg_jit_enabled()) {
 		m_jit.reset();
+		m_meg_jit_wait = 0;
 		return;
 	}
 	if (!m_jit)
-		m_jit.reset(new meg_jit);
+		m_jit.reset(new meg_jit(*m_meg, *this));
 	meg_jit &j = *m_jit;
-	j.ops = m_meg_ops.data();
-	if (!j.build(j.gen, *m_meg, j.ops, *this, false))
-		j.gen.fn = nullptr;
-	j.gen.revram_enable = m_revram_enable;
-	// プログラムか番地が変わったので、焼き込んだ版は作り直す
-	j.spec.fn = nullptr;
-	j.spec_tried = false;
-	j.seen_const_gen = m_meg_const_gen;
+	j.collect();
+	j.want.set(m_meg_ops.data(), m_meg->m_delay_3, m_meg->m_delay_2, m_revram_enable);
+	j.cur = j.find(j.want);
+	j.failed = false;
 	j.stable = 0;
+	j.spec_tried = false;
+	j.spec_check = true;
+	j.seen_const_gen = m_meg_const_gen;
+	m_meg_jit_wait = j.cur ? 0 : 1;
 }
 
-// 訳した物を使えなくする（次に meg_jit_rebuild() を呼ぶまで解釈実行で回る）
-void swp30_device::meg_jit_invalidate()
+void swp30_device::meg_jit_rebuild()
 {
-	if (m_jit) {
-		m_jit->gen.fn = nullptr;
-		m_jit->spec.fn = nullptr;
-	}
+	if (!m_jit)
+		return;
+	meg_jit &j = *m_jit;
+	j.collect();
+	if (j.cur || j.failed)
+		return;
+	if (!j.submit(false))
+		m_meg_jit_wait = meg_jit_delay();        // the compiler is still on an older program: ask again at the next sample
 }
 
 bool swp30_device::meg_jit_run()
 {
 	meg_jit *j = m_jit.get();
-	if (!j || !j->gen.fn)
+	if (!j)
+		return false;
+	j->collect();
+	meg_jit::entry *e = j->cur;
+	if (!e)
 		return false;
 
 	// S-MU2000: 区画の有効・無効が訳したときと変わっていたら、訳し直すまで解釈実行で回す。
 	// revram_enable_w からも作り直しを頼んでいるが、取りこぼしても正しく鳴るように二重にしておく
-	if (j->gen.revram_enable != m_revram_enable) {
-		meg_jit_invalidate();
-		m_meg_jit_wait = 1;
-		return false;
+	if (e->gen.revram_enable != m_revram_enable) {
+		meg_jit_changed();
+		e = j->cur;
+		if (!e)
+			return false;
 	}
 
-	meg_jit::code *c = &j->gen;
+	meg_jit::code *c = &e->gen;
 	if (g_meg_bake) {
 		const u32 cg = m_meg_const_gen;
 		if (cg != j->seen_const_gen) {
 			j->seen_const_gen = cg;
 			j->stable = 0;
 			j->spec_tried = false;
+			j->spec_check = true;
 		} else if (j->stable < meg_jit::STABLE)
 			j->stable++;
-		if (j->spec.fn && j->spec_const_gen == cg)
-			c = &j->spec;
-		else if (j->stable >= meg_jit::STABLE && !j->spec_tried) {
-			j->spec_tried = true;
-			if (j->build(j->spec, *m_meg, j->ops, *this, true)) {
-				j->spec_const_gen = cg;
-				c = &j->spec;
-			} else
-				j->spec.fn = nullptr;
+		if (j->spec_check) {
+			j->spec_check = false;
+			j->spec_ok = e->spec.fn && e->spec_const == m_meg->m_const;
 		}
+		if (j->spec_ok)
+			c = &e->spec;
+		else if (j->stable >= meg_jit::STABLE && !j->spec_tried)
+			j->spec_tried = j->submit(true);   // used from a later sample, when it is ready
 	}
 
 	if (c->d3 != m_meg->m_delay_3 || c->d2 != m_meg->m_delay_2)
@@ -603,15 +830,17 @@ u64 swp30_device::meg_jit_selftest()
 // （命令の出し分けは中の #if SMU_X64ASM_MODE == 32 で行う。x86-64 の出す機械語は従来と 1 バイトも同じ）
 #if !SMU2000_MEG_JIT
 
-bool swp30_device::meg_jit::build(code &, meg_state &, const meg_state::op *, swp30_device &, bool)
+bool swp30_device::meg_jit::build(code &, const job &, meg_state &, swp30_device &)
 {
 	return false;
 }
 
 #elif !defined(__aarch64__)	// x86（x64 と SMU2000_MEG_JIT32 の両モード。SMU_X64ASM_MODE で切り替える）
 
-bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *ops, swp30_device &swp, bool bake)
+bool swp30_device::meg_jit::build(code &cd, const job &from, meg_state &ms, swp30_device &swp)
 {
+	const meg_state::op *const ops = from.src.ops.data();
+	const bool bake = from.bake;
 	fn_t &fn = cd.fn;
 	void *&buf = cd.buf;
 	size_t &buf_size = cd.buf_size;
@@ -623,11 +852,11 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 	for (u32 pc = 0; pc != 0x180; pc++)
 		if (ops[pc].jump)
 			branchy = true;
-	if (swp.m_reverb_ram.size() < 0x40000)
+	if (!from.ram_ok)
 		return false;
 
-	d3 = ms.m_delay_3;
-	d2 = ms.m_delay_2;
+	d3 = from.src.d3;
+	d2 = from.src.d2;
 	const auto slot3 = [&](u32 k) { return (d3 + k) % 3; };
 	const auto slot2 = [&](u32 k) { return (d2 + k) % 2; };
 
@@ -657,7 +886,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 	const s32 o_lfo      = off(&ms, ms.m_lfo.data());
 	const s32 o_lfo_counter = off(&ms, ms.m_lfo_counter.data());
 	// get_lfo を機械語にするのは、sin 表が 1/4 周期ぶん（0x8000 個）そろっているときだけ
-	const u16 *sintab = swp.m_sintab.count() >= 0x8000 ? swp.m_sintab.target() : nullptr;
+	const u16 *sintab = from.sintab;
 	const s32 o_seed     = off(&swp, &swp.m_rand_seed);
 	const s32 o_flag_n   = off(&swp, &swp.m_meg_flag_n);
 	const s32 o_flag_z   = off(&swp, &swp.m_meg_flag_z);
@@ -1125,7 +1354,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 		// 「p = 0 * x + p」のように p が変わらない命令は丸ごと省く（結果はビット単位で同じ）
 		bool alu_skip = false;
 		if (o.alu && bake && !o.m1_from_t && o.mmode != 3) {
-			s64 c = ms.m_const[k];
+			s64 c = from.consts[k];
 			if (o.m1_expand)
 				c = meg_state::m1_expand(s16(c));
 			const bool m_zero = o.mmode == 0 || c == 0;
@@ -1195,7 +1424,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 		if (o.dm && o.dm_src <= 3) st.lfo++;
 		if (o.dm) st.dm_src[o.dm_src & 7]++;
 		if (o.alu && !alu_skip && !o.m1_from_t && o.mmode == 2) {
-			const s64 c = o.m1_expand ? meg_state::m1_expand(s16(ms.m_const[k])) : s64(ms.m_const[k]);
+			const s64 c = o.m1_expand ? meg_state::m1_expand(s16(from.consts[k])) : s64(from.consts[k]);
 			st.mul++;
 			const s64 ac = c < 0 ? -c : c;
 			if (ac && !(ac & (ac - 1))) st.mul_pow2++;
@@ -1556,7 +1785,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 			if (o.t_from_p)
 				a.loadu16(RAX, M(o_t_value + 2 * slot2(k)));
 			else if (bake)
-				a.imm32(RAX, u16(ms.m_const[k]));
+				a.imm32(RAX, u16(from.consts[k]));
 			else
 				a.loadu16(RAX, M(o_const + 2 * s32(k)));
 			a.store16(M(o_t + 2 * o.t), RAX);
@@ -1610,7 +1839,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 		}
 		// S-MU2000: 無効な区画（0x80e）への出し入れは、訳すときに省く。
 		// 書き込みは落ち、読み出しは 0 になる。有効・無効が変われば訳し直す（meg_jit_run）
-		if (o.memop && BIT(swp.m_revram_enable, o.region)) {
+		if (o.memop && BIT(from.src.revram_enable, o.region)) {
 			if (o.memop != 1)
 				a.store32i(M(o_memr_val + 4 * slot2(k)), 0);
 		} else if (o.memop) {
@@ -1734,6 +1963,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 	if (!exec_mem::make_executable(buf, buf_size))
 		return false;
 	fn = reinterpret_cast<fn_t>(buf);
+	cd.revram_enable = from.src.revram_enable;
 	{
 		static const bool stats = std::getenv("SMU2000_MEG_JIT_STATS") != nullptr;
 		if (stats)
@@ -1784,8 +2014,10 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 // The arm64 MEG JIT. Same shape as the x86-64 version above (which carries the
 // comments explaining what each section computes); only the notes where the
 // two differ are repeated here.
-bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *ops, swp30_device &swp, bool bake)
+bool swp30_device::meg_jit::build(code &cd, const job &from, meg_state &ms, swp30_device &swp)
 {
+	const meg_state::op *const ops = from.src.ops.data();
+	const bool bake = from.bake;
 	using namespace a64;
 
 	// The baked-constant variant of the x86-64 backend has no arm64 equivalent
@@ -1804,11 +2036,11 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 	for (u32 pc = 0; pc != 0x180; pc++)
 		if (ops[pc].jump)
 			branchy = true;
-	if (swp.m_reverb_ram.size() < 0x40000)
+	if (!from.ram_ok)
 		return false;
 
-	cd.d3 = ms.m_delay_3;
-	cd.d2 = ms.m_delay_2;
+	cd.d3 = from.src.d3;
+	cd.d2 = from.src.d2;
 	const auto slot3 = [&](u32 k) { return (cd.d3 + k) % 3; };
 	const auto slot2 = [&](u32 k) { return (cd.d2 + k) % 2; };
 
@@ -1854,7 +2086,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 		return false;
 	// The LFO goes inline only with a full quarter-wave table (0x8000
 	// entries), same rule as the x86-64 backend; otherwise call the helper.
-	const u16 *sintab = swp.m_sintab.count() >= 0x8000 ? swp.m_sintab.target() : nullptr;
+	const u16 *sintab = from.sintab;
 
 	// instructions that must leave a t value in the ring (2 later one is read), plus the tail
 	bool need_tval[0x180] = {};
@@ -2488,7 +2720,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 			table_done = a.b();
 		}
 		// S-MU2000: 無効な区画（0x80e）への出し入れは、訳すときに省く（x86 側と同じ）
-		if (o.memop && BIT(swp.m_revram_enable, o.region)) {
+		if (o.memop && BIT(from.src.revram_enable, o.region)) {
 			if (o.memop != 1) {
 				a.mov_imm32(A, 0);
 				stw(A, MS, o_memr_val + 4 * slot2(k));
@@ -2597,6 +2829,7 @@ bool swp30_device::meg_jit::build(code &cd, meg_state &ms, const meg_state::op *
 	if (!exec_mem::make_executable(cd.buf, cd.buf_size))
 		return false;
 	cd.fn = reinterpret_cast<fn_t>(cd.buf);
+	cd.revram_enable = from.src.revram_enable;
 	return true;
 }
 

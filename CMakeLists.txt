@@ -18,6 +18,19 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Link-time optimisation for the emulator core and the programs built on it (the plug-in's own code has it from JUCE's flags):
+# the CPU, chip and board code call each other many times a sample, across source files.  Release builds; unset before plugin/
+option(ASERIES_CORE_LTO "Link-time optimisation of the emulator core (Release builds)" ON)
+if(ASERIES_CORE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT ASERIES_IPO_OK OUTPUT ASERIES_IPO_WHY LANGUAGES CXX)
+  if(ASERIES_IPO_OK)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+  else()
+    message(STATUS "No link-time optimisation of the emulator core: ${ASERIES_IPO_WHY}")
+  endif()
+endif()
+
 set(SMU third_party/s-mu2000/src)
 add_library(sh7043core STATIC
   ${SMU}/compat/compat.cpp
@@ -32,7 +45,14 @@ target_include_directories(sh7043core PUBLIC ${SMU} ${SMU}/compat)
 # The SWP30B: RS7007's copy of S-MU2000's swp30 core (RS7000-calibrated; third_party/PATCHES.md)
 add_library(swp30core STATIC ${SMU}/mame/sound/swp30.cpp ${SMU}/mame/sound/swp30_jit.cpp)
 target_include_directories(swp30core PUBLIC ${SMU} ${SMU}/compat PRIVATE ${SMU}/mame/sound)
-target_link_libraries(swp30core PUBLIC sh7043core)
+find_package(Threads REQUIRED)          # A4000 patch: the effects compiler runs on a thread of its own
+target_link_libraries(swp30core PUBLIC sh7043core Threads::Threads)
+# Profile-guided optimisation of the chip core: a training run at configure time (cmake/pgo.cmake)
+option(ASERIES_PGO "Profile-guided optimisation of the sound-chip core (clang, Release builds)" ON)
+if(ASERIES_PGO)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/pgo.cmake)
+  aseries_pgo(swp30core)
+endif()
 
 add_library(a4000board STATIC src/a4000.cpp src/board_state.cpp src/aieb1.cpp src/rs7000lcd/sed1335.cpp src/rs7000lcd/png_writer.cpp src/fat_volume.cpp src/folder_disk.cpp src/sfs_volume.cpp src/made_disk.cpp)
 target_link_libraries(a4000board PUBLIC sh7043core swp30core)
@@ -134,5 +154,6 @@ if(ASERIES_PLUGIN)
   set_target_properties(aseriessvg PROPERTIES C_STANDARD 11 CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
   target_compile_options(aseriessvg PRIVATE -w)
   set_target_properties(a4000board sh7043core swp30core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  unset(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)     # (its targets take juce_recommended_lto_flags)
   add_subdirectory(plugin)
 endif()

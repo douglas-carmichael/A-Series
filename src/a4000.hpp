@@ -71,6 +71,24 @@ struct DpmAccess { uint64_t cycles = 0; uint32_t pc = 0, addr = 0, value = 0; in
 
 class Aieb1;
 
+// A copy of a running machine, taken quickly by Board::capture_state(); Board::pack_state() then builds the snapshot from it on any
+// thread while the machine runs on.  A board has one copy of its sample memory, so only one capture of it can be outstanding:
+// capture_state() waits until the last one was packed or destroyed.
+class StateCapture {
+public:
+    StateCapture();
+    ~StateCapture();
+    StateCapture(const StateCapture &) = delete;
+    StateCapture &operator=(const StateCapture &) = delete;
+    // Allocate the buffers ahead (and touch their pages), so that capture_state() does not wait for the system's memory
+    void prepare(bool a5000);
+
+private:
+    friend class Board;
+    struct Data;
+    std::unique_ptr<Data> d_;
+};
+
 class Board {
 public:
     explicit Board(const Options &o = Options());
@@ -205,12 +223,21 @@ public:
 
     bool aux_out() const;
     bool output_mutes() const;
+    uint32_t effect_mutes() const;   // times an effect change began to mute the outputs (as the chip does it), since power-on
     bool fast() const;
     unsigned midi_speed() const;
     // Whole-machine snapshot (CPU, SWP30B, RAM, peripherals, sparse wave_ram; external disk images stay host-owned).
     // load_state() is failure-atomic: any failure leaves the live Board untouched. Restore is instantaneous (callers
     // loading under live audio should fade/reset downstream resamplers); host fast-forward (set_fast) is cleared on load.
     bool save_state(std::vector<uint8_t> &out);
+    // save_state() in two steps, for a host that must not stop the machine for long (a DAW saving while it plays).  capture_state()
+    // copies what running changes (CPU, chips, RAM, peripherals) and only those 16 KiB pages of sample memory that sync_wave_copy()
+    // has not copied yet; pack_state() builds from that exactly the bytes save_state() would have at that moment.
+    bool capture_state(StateCapture &c);
+    static bool pack_state(StateCapture &c, std::vector<uint8_t> &out);
+    // Bring the copy of the sample memory up to date, at most max_pages written pages (call it between audio blocks, on the thread
+    // that runs the machine).  Returns how many it dealt with; none while a capture is outstanding.
+    size_t sync_wave_copy(size_t max_pages);
     bool load_state(const uint8_t *data, size_t size, std::string *err = nullptr);
 
 private:

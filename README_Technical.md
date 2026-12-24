@@ -158,6 +158,7 @@ From the top:
 | **Machine** | A4004 or A5005 (the A4000 with the A4004's blue panel, or the A5000 with the A5005's black one; the sampler restarts), and the sample memory. |
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
+| **Dropouts** | Counts since the plug-in was loaded or **Reset counts**. Unwanted: late blocks (they took longer to make than to play), blocks left silent because the machine was busy, and the longest block in % of its time. On purpose: blocks muted while a disk loads or for a restart or restore, and effect changes that muted the outputs, as the unit does. It cannot see dropouts that happen elsewhere in the DAW or the audio driver. |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
 | **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.5". |
 
@@ -185,6 +186,13 @@ memory). The project keeps whether it is open, where it is, its size and Size.
 
 - **Browser** (left): Programs, Samples and Banks with a search. Click a program to open it (the sampler switches to it too),
   double-click or drag a sample or bank to add it.
+- **Themes:** Settings → **Editor theme** chooses Bauhaus Light (the default), Bauhaus Dark, Modern or a theme of your own; the choice
+  is kept for every instance, and an open editor follows at once. A theme of your own is a `.a5ktheme` text file in the theme folder
+  (by default `Themes` beside `A-Series.settings`; **Choose...** sets another), named after the theme. **Copy to folder** writes the
+  chosen theme there with every setting spelled out, to edit; **Reload** reads it again. It starts from a built-in theme (`base = Modern`)
+  and sets any colours, the two fonts and these choices: `controls` knobs / sliders, `switches` pills / tickboxes, `tabs` underline /
+  boxed, `tab_rows` one / two, `page_names` short / full, `header` marks / plain, `panels` filled / ruled, `buttons` soft / boxed,
+  `dark` yes / no. A theme cannot move or hide parts of the editor. What could not be read of a file is said at the bottom of Settings.
 - **Keymap:** shift- or cmd/ctrl-click, or drag a rectangle, to select several zones; edits and drags then go to all of them. Drag
   an edge, the zone, or the root marker (the triangle). Click again to reach a zone underneath. Arrow keys move the selection
   (shift: an octave, or 12 velocities), Delete removes it. Cmd/ctrl-scroll or pinch zooms, scroll moves. A right-click has the
@@ -193,7 +201,7 @@ memory). The project keeps whether it is open, where it is, its size and Size.
 - **Waveform:** the start, end and loop points to drag, with snap to zero crossings and a view of the loop's join. The wave is
   copied straight out of the emulated sample memory, in well under a second at any length. Only when the firmware's record of it is not
   found there does the editor ask for a MIDI dump (minutes for a long wave).
-- **Pages** (below): the sample's on the left of the rule, the program's on the right. Double-click a knob to type a value, shift-drag
+- **Pages** (below): a row of tabs for the sample and one for the whole program. Double-click a slider to type a value, shift-drag
   for fine steps. A dot of the bank's colour marks a value that belongs to the zone's bank. **Copy** and
   **Paste** (cmd/ctrl-C and V) move a page's values to other zones, and **File…** keeps a page as a text file (`ZoneTemplate.h`,
   "A-Series zone settings 1") or loads one. The key and velocity range, the root key and the Wave page stay with their zone.
@@ -202,7 +210,7 @@ memory). The project keeps whether it is open, where it is, its size and Size.
   taken out, it stays in memory. Removing a zone from the program takes its whole bank out.
 - **Save as WAV…** (Wave, or a right-click on a sample): 16-bit, with the sampling rate, root key and loop.
 - **Root key** is what the sampler's own screens and manual call the original key.
-- **Live FX…** (at the top in A-Series FX; *New program…* on the Audio in page in both plug-ins) makes a program that plays the audio
+- **Live FX…** (at the top in A-Series FX; *New program…* on the AD input page in both plug-ins) makes a program that plays the audio
   input, in stereo, through effects 1→2→3, and selects it on the sampler. It starts blank or from one of four chains. It takes the first
   program that has no samples and whose audio input is off, so an effects program is not taken for an empty one.
 - **Dropped files** go to the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
@@ -220,7 +228,7 @@ synthesis oscillators, more than one filter and three envelopes a voice.
 
 - `plugin/source/EditorView.cpp` is the window: the pages, the selection and the undo steps. `EditorViews.cpp` has the map, the
   keyboard, the table and the waveform, `EditorWidgets.cpp` the knobs and curves, `EditorTools.h` the arithmetic, `EditorTheme.h`
-  the colours.
+  the themes.
 - Read memory reads the programs in the sampler's list and the one shown, then the other programs in the background: the list does
   not say what was put into a program since it was loaded. That runs ahead only while nothing sounds.
 - The parameter, effect and value tables come from the page's editor. After changing them there, run
@@ -344,6 +352,12 @@ It takes effect at once. Off: the plain 4-point resampler and no mutes, as befor
 
 **The project keeps:** the volume knobs, the window's width, the floppy (or the zip it was made from), the hard-disk and CD images
 that were in, and its INTERNAL.
+
+**Saving while playing:** the sound is not faded or stopped. The save copies the machine between two audio blocks (the CPUs,
+chips and RAM, and only the 16 KiB pages of sample memory written since they were last copied: a shadow copy is kept current a
+few pages a block), then packs, checksums and writes the project while the machine plays on. The copy takes a few milliseconds
+(measured: 1.6 ms A4000, 3 ms A5000, on a cloud x86 machine), so at small buffers the block that waits for it can still be late
+and is counted under Dropouts. The shadow copy takes as much memory again as the loaded samples.
 
 **MIDI:** MIDI from the host goes to MIDI IN A; MIDI OUT A comes back to the host.
 
@@ -586,6 +600,19 @@ cmake --build build-linux --target ASeries_VST3 ASeries_CLAP
 cmake -S . -B build-mac -G Xcode -DASERIES_PLUGIN=ON -DASERIES_CLAP=ON "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
 cmake --build build-mac --config Release --target ASeries_AU ASeries_VST3 ASeries_CLAP
 ```
+
+Release builds optimise the emulator core at link time too (`-DASERIES_CORE_LTO=OFF` turns it off). With the CPUs busy this
+made the emulation about 17 % faster on the A4000 and more on the A5000 (clang 18, Linux x86); with the sampler idle, no
+measurable difference.
+
+The sound chip's code (voices, filters, mixer) is also built with profile-guided optimisation when the compiler is clang: at
+configure time `tools/pgo_train.cpp` is built for the build machine and run, playing made-up voices and effects on the chip
+(no firmware and no samples), and `swp30core` is compiled with what it counted (`cmake/pgo.cmake`; `-DASERIES_PGO=OFF` turns it
+off).  It needs clang's profiling runtime and `llvm-profdata` (Ubuntu: `libclang-rt-dev`, `llvm`); without them CMake warns and
+builds without it.  The gain is small: about 5 % on the sound chip with many voices (clang 18, Linux x86).
+
+**Effect changes:** compiled effects programs are cached, and new ones are compiled on a separate thread, so the audio
+thread neither compiles nor, for an effect it has run before, interprets.
 
 The plug-ins land in `<build>/plugin/ASeries_artefacts/Release/`.
 

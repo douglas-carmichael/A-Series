@@ -14,12 +14,15 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <set>
 #include <thread>
 
 #include "EditorModel.h"
 #include "EditorView.h"
 #include "EditorViews.h"
 #include "PluginProcessor.h"
+#include "EditorTheme.h"
+#include "PluginEditor.h"
 
 using namespace aseries;
 
@@ -102,7 +105,8 @@ void made_up(EditorModel& m)
         for (const auto& x : ed::easy_params()) {
             const juce::String t = x.label;
             if (t.contains("high")) e.ee[size_t(x.off)] = 127;
-            if (t == "MIDI channel" || t == "Alternate group") e.ee[size_t(x.off)] = 0xFF;
+            if (x.min == -1) e.ee[size_t(x.off)] = 0xFF;   // as the sample
+            if (t == "MIDI control") e.ee[size_t(x.off)] = 1;
         }
         pg.entries.push_back(e);
         m.objects.push_back({16, names[i]});
@@ -195,6 +199,51 @@ void run_mouse(EditorView& view, EditorModel& m)
     ui([&] { view.undo(); view.undo(); });
 }
 
+// every EASY EDIT setting of the first zone changed on the page, and the program dumped again from the sampler
+void easy_edit(EditorView& view, EditorModel& m, const std::string& prog)
+{
+    std::vector<uint8_t> was;
+    int idx = -1;
+    ui([&] {
+        view.select_zones(0, 1);
+        view.show("Keymap", "Easy Edit");
+        idx = m.zones(prog)[0].idx;
+        was = m.programs[prog].entries[size_t(idx)].ee;
+    });
+    const auto want = [](const EasyParam& e) {
+        switch (e.p4) {
+        case 8: return 30; case 7: return 90; case 11: return 10; case 10: return 100;   // the limits
+        case 12: case 13: case 14: case 21: case 23: return 1;
+        case 25: return 0;
+        case 2: return 5; case 16: return 3;
+        default: return e.max / 2 * (e.p4 & 1 ? -1 : 1);
+        }
+    };
+    const auto again = [&] {                             // the block as the sampler has it
+        juce::Thread::sleep(3000);                       // (the changes still going out)
+        ui([&] { auto& ee = m.programs[prog].entries[size_t(idx)].ee; std::fill(ee.begin() + 21, ee.end(), uint8_t(0xAA)); m.select_program(prog); });
+        std::vector<uint8_t> ee;
+        wait(60000, [&] { ee = m.programs[prog].entries[size_t(idx)].ee; return ee.size() == 56 && ee[55] != 0xAA; });
+        ui([&] { view.select_zones(0, 1); });
+        return ee;
+    };
+    ui([&] { for (const auto& e : ed::easy_params()) view.set_shown(e.label, want(e)); });
+    auto now = again();
+    juce::StringArray wrong;
+    for (const auto& e : ed::easy_params()) if (ed::easy_decode(e, now[size_t(e.off)]) != want(e)) wrong.add(juce::String(e.label) + " " + juce::String(ed::easy_decode(e, now[size_t(e.off)])));
+    check(wrong.isEmpty(), "every Easy Edit setting arrived" + (wrong.isEmpty() ? juce::String() : " but " + wrong.joinIntoString(", ")));
+    std::set<int> mine;
+    for (const auto& e : ed::easy_params()) mine.insert(e.off);
+    juce::StringArray other;
+    for (int i = 0; i < 56; i++) if (!mine.count(i) && was.size() == 56 && now[size_t(i)] != was[size_t(i)]) other.add(juce::String(i));
+    check(other.isEmpty() && (now[35] & 0xC0) == (was[35] & 0xC0), "nothing else in the block changed " + other.joinIntoString(", "));
+    ui([&] { for (const auto& e : ed::easy_params()) if (e.min == -1) view.set_shown(e.label, -1); });
+    now = again();
+    bool smp = true;
+    for (const auto& e : ed::easy_params()) if (e.min == -1) smp = smp && ed::easy_decode(e, now[size_t(e.off)]) == -1;
+    check(smp, "set back to the sample's own");
+}
+
 void run_made_up()
 {
     std::printf("on a made-up memory\n");
@@ -202,6 +251,7 @@ void run_made_up()
     std::unique_ptr<EditorView> view;
     ui([&] {
         proc = std::make_unique<Processor>();
+        if (const char* t = std::getenv("ASERIES_TEST_THEME")) theme_choice::set(th::THEMES[std::atoi(t) % th::NTHEMES].name, {});
         view = std::make_unique<EditorView>(*proc);
         view->setSize(1280, 820);
     });
@@ -212,7 +262,7 @@ void run_made_up()
         juce::StringArray have;
         ui([&] { view->show("Keymap", pg); have = view->shown_params(); });
         shot(*view, "page " + pg);
-        static const std::map<juce::String, const char*> group = {{"Mapping", "Mapping"}, {"Pitch", "Pitch"}, {"Filter", "Filter"}, {"Amp", "Amplitude"}, {"LFO", "LFO"}, {"Wave", "Wave"}, {"Output", "Output"}, {"Modulation", "Controls"}};
+        static const std::map<juce::String, const char*> group = {{"Mapping", "Mapping"}, {"Pitch", "Pitch"}, {"Filter", "Filter"}, {"Amplitude", "Amplitude"}, {"LFO", "LFO"}, {"Wave", "Wave"}, {"Output", "Output"}, {"Controls", "Controls"}};
         if (const auto it = group.find(pg); it != group.end()) {
             juce::StringArray missing;
             for (const auto& p : ed::sample_params()) if (juce::String(p.group) == it->second && !have.contains(p.label)) missing.add(p.label);
@@ -220,6 +270,10 @@ void run_made_up()
             juce::StringArray twice = have;
             twice.removeDuplicates(false);
             check(twice.size() == have.size(), pg + ": no parameter twice");
+        } else if (pg == "Easy Edit") {
+            juce::StringArray want;
+            for (const auto& p : ed::easy_params()) want.add(p.label);
+            check(have.size() == want.size() && std::all_of(want.begin(), want.end(), [&](const auto& l) { return have.contains(l); }), "Easy Edit: a control for every setting, once");
         } else check(!have.isEmpty() || pg == "MIDI", pg + ": has controls");
     }
     juce::StringArray groups;
@@ -228,6 +282,61 @@ void run_made_up()
 
     ui([&] { view->show("Keymap", "Filter"); view->select_zones(0, 3); });
     shot(*view, "three zones");
+    // the themes: the editor follows the choice (its timer), and the page keeps its controls
+    const juce::File themes = juce::File::getSpecialLocation(juce::File::tempDirectory).getNonexistentChildFile("a5k-themes", {});
+    themes.createDirectory();
+    themes.getChildFile("Red.a5ktheme").replaceWithText("base = Modern\ncontrols = sliders\nsample = #FF0000\nfilter = #00ff00 ; a comment\n");
+    themes.getChildFile("Broken.a5ktheme").replaceWithText("base = Nothing\ntabs = round\ntext = red\nsize = 3\njunk\n");
+    const juce::String first = theme_choice::name(), folder = theme_choice::folder();
+    for (const juce::String t : {"Bauhaus Dark", "Modern", "Red", "Broken", "Gone", "Bauhaus Light"}) {
+        juce::StringArray before, after;
+        ui([&] { before = view->shown_params(); theme_choice::set(t, themes.getFullPathName()); });
+        juce::Thread::sleep(200);
+        ui([&] { after = view->shown_params(); });
+        check(after == before, t + ": the page unchanged");
+        bool accents = false;                          // (the tabs made with the view take the new theme's colours)
+        ui([&] {
+            for (auto* c : view->getChildren())
+                if (auto* b = dynamic_cast<juce::TextButton*>(c); b && b->getButtonText() == "Keymap")
+                    accents = juce::int64(b->getProperties()["accent"]) == juce::int64(th::SAMPLE.getARGB());
+        });
+        check(accents, t + ": the tabs' colour");
+        if (t == "Red") check(th::active.name == "Red" && !th::active.knobs && th::active.underline_tabs && th::SAMPLE == juce::Colour(0xFFFF0000) && th::MAP_SAMPLE == th::SAMPLE
+                                  && th::FILTER == juce::Colour(0xFF00FF00), "a theme file: its base, its choices, its colours");
+        shot(*view, "three zones " + t);
+    }
+    ui([&] {
+        check(th::theme_names(themes) == juce::StringArray{"Bauhaus Light", "Bauhaus Dark", "Modern", "Broken", "Red"}, "the themes: built in, then the folder's");
+        check(th::use_theme("Broken", themes).size() == 5, "what a theme file has wrong is told");
+        th::use_theme("Red", themes);
+        themes.getChildFile("Again.a5ktheme").replaceWithText(th::theme_text());
+        const juce::Colour sample = th::SAMPLE, bar = th::BAR;
+        check(th::use_theme("Again", themes).isEmpty() && th::SAMPLE == sample && th::BAR == bar && !th::active.knobs, "a theme written out reads back the same");
+        SettingsPanel panel(*proc);
+        theme_choice::set("Red", themes.getFullPathName());
+        panel.setSize(SettingsPanel::kWidth, 2000);
+        panel.load();
+        panel.setSize(SettingsPanel::kWidth, panel.content_height());
+        auto* box = [&]() -> juce::ComboBox* {
+            std::function<juce::Component*(juce::Component&)> find = [&](juce::Component& c) -> juce::Component* {
+                if (c.getComponentID() == "theme") return &c;
+                for (auto* k : c.getChildren()) if (auto* r = find(*k)) return r;
+                return nullptr;
+            };
+            return dynamic_cast<juce::ComboBox*>(find(panel));
+        }();
+        check(box && box->getText() == "Red" && box->getNumItems() == 6, "Settings lists the themes and shows the chosen one");
+        if (const char* d = std::getenv("ASERIES_TEST_SHOTS")) {
+            juce::PNGImageFormat png;
+            juce::File f = juce::File(d).getChildFile("settings.png");
+            f.deleteFile();
+            juce::FileOutputStream o(f);
+            png.writeImageToStream(panel.createComponentSnapshot(panel.getLocalBounds()), o);
+        }
+        theme_choice::set(first, folder);
+    });
+    juce::Thread::sleep(200);
+    themes.deleteRecursively();
     bool set = false;
     ui([&] { set = view->set_shown("Cutoff", 33); });
     check(set && value(m, "PIANO C1", "Cutoff") == 33 && value(m, "PIANO C2", "Cutoff") == 33 && value(m, "PIANO C3 soft", "Cutoff") == 33 && value(m, "PIANO C4", "Cutoff") == 70, "a change goes to the selected zones only");
@@ -266,7 +375,7 @@ void run_made_up()
             cut = value(m, "PIANO C2", "Cutoff");
             saved = m.save_page_file(m.zones(m.prog)[0], "Filter", f, err);
             view->select_zones(1, 1);
-            view->show("Keymap", "Amp");
+            view->show("Keymap", "Amplitude");
             loaded = view->load_page(f);
         });
         check(saved && loaded && cut != 21 && value(m, "PIANO C2", "Cutoff") == 21, "a page saved in a file and loaded onto another zone (" + juce::String(cut) + " to " + juce::String(value(m, "PIANO C2", "Cutoff")) + ")");
@@ -286,7 +395,7 @@ void run_made_up()
     }
     ui([&] { view->show("Waveform", "Wave"); view->select_zones(3, 1); });
     shot(*view, "waveform");
-    ui([&] { view->show("Zones", "Amp"); });
+    ui([&] { view->show("Zones", "Amplitude"); });
     shot(*view, "zone list");
     ui([&] { view->setSize(980, 620); view->show("Keymap", "Filter"); });
     shot(*view, "smallest");
@@ -335,6 +444,7 @@ void run_live(const juce::File& dir, const juce::String& fw)
     juce::uint32 since = 0;
     ui([&] {
         proc = std::make_unique<Processor>();
+        if (const char* t = std::getenv("ASERIES_TEST_THEME")) theme_choice::set(th::THEMES[std::atoi(t) % th::NTHEMES].name, {});
         auto s = proc->settings();
         s.fw_folder = fw;
         s.simm = 32;
@@ -369,11 +479,11 @@ void run_live(const juce::File& dir, const juce::String& fw)
         if (names.size() >= 4) {
             const int level0 = value(m, names[1], "Level");
             // a knob dragged over four zones, a range, a level that is undone
-            ui([&] { for (int v = 100; v >= 40; v--) view->set_shown("Cutoff", v); view->show("", "Amp"); view->select_zones(1, 1); view->set_shown("Level", 55); });
-            ui([&] { view->undo(); view->show("", "Mapping"); view->set_shown("Key high", 70); view->set_shown("Key low", 50); view->show("", "Settings"); });
+            ui([&] { for (int v = 100; v >= 40; v--) view->set_shown("Cutoff", v); view->show("", "Amplitude"); view->select_zones(1, 1); view->set_shown("Level", 55); });
+            ui([&] { view->undo(); view->show("", "Mapping"); view->set_shown("Key high", 70); view->set_shown("Key low", 50); view->show("", "Program"); });
             check(wait(60000, [&] { return m.pparams.count(m.prog) != 0; }), "program settings read");
             settle(60000);
-            ui([&] { view->show("", "Settings"); view->set_shown("Program level", 77); view->show("", "Effects"); });
+            ui([&] { view->show("", "Program"); view->set_shown("Program level", 77); view->show("", "Effects"); });
             settle(60000);
             shot(*view, "live 2 effects");
             const std::string prog = m.prog;
@@ -388,12 +498,13 @@ void run_live(const juce::File& dir, const juce::String& fw)
             check(all, "the cutoff arrived in all four samples");
             check(value(m, names[1], "Level") == level0, "the undone level is back in the sampler");
             check(value(m, names[1], "Key high") == 70 && value(m, names[1], "Key low") == 50, "the key range arrived");
-            ui([&] { view->show("", "Settings"); });
+            ui([&] { view->show("", "Program"); });
             check(wait(60000, [&] { return m.pparams.count(prog) && m.pparams[prog].v.count(EditorModel::pkey({1, 0, 0, 0, 0, 0})) + m.pparams[prog].v.size() > 0; }), "program settings read again");
             settle(60000);
             int level = -1;
             for (const auto& q : ed::prog_params()) if (juce::String(q.label) == "Program level") { std::lock_guard<std::recursive_mutex> l(m.m); const auto& v = m.pparams[prog].v; const auto it = v.find(EditorModel::pkey({1, q.p2, q.p3, q.p4, 0, 0})); if (it != v.end()) level = it->second; }
             check(level == 77, "the program's level arrived (" + juce::String(level) + ")");
+            easy_edit(*view, m, prog);
             const auto t0 = juce::Time::getMillisecondCounter();
             check(wait(120000, [&] { for (const auto& [n, p] : m.programs) if (p.unread) return false; return true; }), "the other programs read in the background");
             std::printf("       (%.1f s more)\n", double(juce::Time::getMillisecondCounter() - t0) / 1000);
